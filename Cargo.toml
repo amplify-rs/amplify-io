@@ -1,0 +1,51 @@
+[package]
+name = "amplify_io"
+version = "0.1.0"
+authors = [
+    "Dr. Maxim Orlovsky <orlovsky@ubideco.org>",
+]
+description = "I/O adapters, byte counters, stream splitting, and deque cursor helpers"
+repository = "https://github.com/rust-amplify/amplify-io"
+homepage = "https://github.com/rust-amplify"
+documentation = "https://docs.rs/amplify_io"
+keywords = ["io", "stream", "counter", "split", "deque"]
+categories = ["asynchronous", "network-programming", "rust-patterns", "no-std"]
+readme = "README.md"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.100.0"
+include = [
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "src/**",
+    "tests/**",
+]
+
+[lib]
+name = "amplify_io"
+
+[features]
+default = ["std"]
+all = ["std"]
+
+alloc = []
+std = ["alloc"]
+
+[package.metadata.docs.rs]
+features = ["all"]
+
+[lints.rust]
+non_ascii_idents = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+mem_forget = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
