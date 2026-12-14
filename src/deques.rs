@@ -20,15 +20,15 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use core::cell::{Ref, RefMut};
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
+#[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
-use alloc::boxed::Box;
 #[cfg(feature = "std")]
 use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
-#[cfg(feature = "std")]
-use std::cell::{Ref, RefMut};
 
 /// A trait for types that can provide a reference to a [`VecDeque`].
 pub trait AsDequeRef<T> {
@@ -37,18 +37,29 @@ pub trait AsDequeRef<T> {
 }
 
 /// A trait for types that can provide a mutable reference to a [`VecDeque`].
+///
+/// Note that implementations for Copy-on-Write / shared smart pointers
+/// ([`Rc`], `Arc`, and [`Cow`]) may clone the entire underlying [`VecDeque`]
+/// when [`AsDequeMut::as_deque_mut`] is called while the buffer is shared or
+/// borrowed.
 pub trait AsDequeMut<T>: AsDequeRef<T> {
     /// Returns a mutable reference to the underlying [`VecDeque`].
+    ///
+    /// For [`Rc`], `Arc`, and [`Cow`], this performs Copy-on-Write cloning
+    /// via [`Rc::make_mut`], `Arc::make_mut`, or [`Cow::to_mut`] if the
+    /// buffer is not uniquely owned.
     fn as_deque_mut(&mut self) -> &mut VecDeque<T>;
 }
 
 impl<T> AsDequeRef<T> for VecDeque<T> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
 }
 
 impl<T> AsDequeMut<T> for VecDeque<T> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self
     }
@@ -58,6 +69,7 @@ impl<T, D> AsDequeRef<T> for &D
 where
     D: AsDequeRef<T> + ?Sized,
 {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         (**self).as_deque_ref()
     }
@@ -67,6 +79,7 @@ impl<T, D> AsDequeRef<T> for &mut D
 where
     D: AsDequeRef<T> + ?Sized,
 {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         (**self).as_deque_ref()
     }
@@ -76,75 +89,89 @@ impl<T, D> AsDequeMut<T> for &mut D
 where
     D: AsDequeMut<T> + ?Sized,
 {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         (**self).as_deque_mut()
     }
 }
 
 impl<T> AsDequeRef<T> for Box<VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self.as_ref()
     }
 }
 
 impl<T> AsDequeMut<T> for Box<VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self.as_mut()
     }
 }
 
 impl<T> AsDequeRef<T> for Rc<VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self.as_ref()
     }
 }
 
+/// Calls [`Rc::make_mut`], cloning the entire [`VecDeque`] if shared.
 impl<T: Clone> AsDequeMut<T> for Rc<VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         Rc::make_mut(self)
     }
 }
 
+#[cfg(target_has_atomic = "ptr")]
 impl<T> AsDequeRef<T> for Arc<VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self.as_ref()
     }
 }
 
+/// Calls [`Arc::make_mut`], cloning the entire [`VecDeque`] if shared.
+#[cfg(target_has_atomic = "ptr")]
 impl<T: Clone> AsDequeMut<T> for Arc<VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         Arc::make_mut(self)
     }
 }
 
 impl<T: Clone> AsDequeRef<T> for Cow<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self.as_ref()
     }
 }
 
+/// Calls [`Cow::to_mut`], cloning the entire [`VecDeque`] if borrowed.
 impl<T: Clone> AsDequeMut<T> for Cow<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self.to_mut()
     }
 }
 
-#[cfg(feature = "std")]
 impl<T> AsDequeRef<T> for Ref<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
 }
 
-#[cfg(feature = "std")]
 impl<T> AsDequeRef<T> for RefMut<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
 }
 
-#[cfg(feature = "std")]
 impl<T> AsDequeMut<T> for RefMut<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self
     }
@@ -152,6 +179,7 @@ impl<T> AsDequeMut<T> for RefMut<'_, VecDeque<T>> {
 
 #[cfg(feature = "std")]
 impl<T> AsDequeRef<T> for MutexGuard<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
@@ -159,6 +187,7 @@ impl<T> AsDequeRef<T> for MutexGuard<'_, VecDeque<T>> {
 
 #[cfg(feature = "std")]
 impl<T> AsDequeMut<T> for MutexGuard<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self
     }
@@ -166,6 +195,7 @@ impl<T> AsDequeMut<T> for MutexGuard<'_, VecDeque<T>> {
 
 #[cfg(feature = "std")]
 impl<T> AsDequeRef<T> for RwLockReadGuard<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
@@ -173,6 +203,7 @@ impl<T> AsDequeRef<T> for RwLockReadGuard<'_, VecDeque<T>> {
 
 #[cfg(feature = "std")]
 impl<T> AsDequeRef<T> for RwLockWriteGuard<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_ref(&self) -> &VecDeque<T> {
         self
     }
@@ -180,6 +211,7 @@ impl<T> AsDequeRef<T> for RwLockWriteGuard<'_, VecDeque<T>> {
 
 #[cfg(feature = "std")]
 impl<T> AsDequeMut<T> for RwLockWriteGuard<'_, VecDeque<T>> {
+    #[inline]
     fn as_deque_mut(&mut self) -> &mut VecDeque<T> {
         self
     }

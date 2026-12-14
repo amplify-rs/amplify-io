@@ -20,6 +20,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use core::cell::Cell;
 use core::fmt;
 use std::error::Error as StdError;
 use std::io;
@@ -35,19 +36,36 @@ use std::sync::Mutex;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const SPLIT_ID_BATCH: u64 = 1024;
+
 #[cfg(target_has_atomic = "64")]
-fn next_split_id() -> u64 {
+fn next_split_id_batch() -> u64 {
     static NEXT_SPLIT_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_SPLIT_ID.fetch_add(1, Ordering::Relaxed)
+    NEXT_SPLIT_ID.fetch_add(SPLIT_ID_BATCH, Ordering::Relaxed)
 }
 
 #[cfg(not(target_has_atomic = "64"))]
-fn next_split_id() -> u64 {
+fn next_split_id_batch() -> u64 {
     static NEXT_SPLIT_ID: Mutex<u64> = Mutex::new(1);
     let mut guard = NEXT_SPLIT_ID.lock().unwrap_or_else(|e| e.into_inner());
-    let id = *guard;
-    *guard = id.wrapping_add(1);
-    id
+    let base = *guard;
+    *guard = base.wrapping_add(SPLIT_ID_BATCH);
+    base
+}
+
+fn next_split_id() -> u64 {
+    thread_local! {
+        static LOCAL_IDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    LOCAL_IDS.with(|cell| {
+        let (mut next, mut end) = cell.get();
+        if next == end {
+            next = next_split_id_batch();
+            end = next.wrapping_add(SPLIT_ID_BATCH);
+        }
+        cell.set((next.wrapping_add(1), end));
+        next
+    })
 }
 
 /// Error returned by [`SplitIo::split`] when an I/O stream cannot be separated
@@ -73,6 +91,7 @@ impl<T: fmt::Debug> StdError for SplitIoError<T> {
 }
 
 impl<T> From<SplitIoError<T>> for io::Error {
+    #[inline]
     fn from(err: SplitIoError<T>) -> Self {
         err.error
     }
@@ -98,6 +117,7 @@ impl<R, W> fmt::Display for JoinIoError<R, W> {
 impl<R: fmt::Debug, W: fmt::Debug> StdError for JoinIoError<R, W> {}
 
 impl<R, W> From<JoinIoError<R, W>> for io::Error {
+    #[inline]
     fn from(_: JoinIoError<R, W>) -> Self {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -109,6 +129,17 @@ impl<R, W> From<JoinIoError<R, W>> for io::Error {
 /// Trait for bidirectional I/O streams and paired handles that can be separated
 /// into independent [`SplitIo::Reader`] and [`SplitIo::Writer`] halves and
 /// joined back into the original type.
+///
+/// # Resource & Origin Notes
+///
+/// - Owned OS stream implementations ([`TcpStream`] and `UnixStream`) duplicate
+///   the underlying file descriptor via `try_clone()`, consuming two OS
+///   descriptors per split stream until one half is dropped or rejoined.
+/// - Origin verification in [`SplitIo::try_join`] and [`SplitIo::join`] is
+///   enforced by stateful stream implementations (`TcpStream`, `&TcpStream`,
+///   `UnixStream`, `&UnixStream`, and adapters wrapping them). Stateless pair
+///   implementations such as `(R, W)`, [`IoPair`], and [`crate::NullIo`] accept
+///   arbitrary halves of the matching types unconditionally.
 pub trait SplitIo: Sized {
     /// Reader half produced by [`SplitIo::split`].
     type Reader: io::Read;
@@ -117,15 +148,17 @@ pub trait SplitIo: Sized {
 
     /// Splits `self` into independent reader and writer halves.
     ///
-    /// On failure (such as when duplicating an OS socket descriptor fails),
-    /// returns [`SplitIoError`] containing both the original value and the
-    /// underlying [`io::Error`].
+    /// On failure (such as when duplicating an OS socket descriptor fails with
+    /// `EMFILE`), returns [`SplitIoError`] containing both the original value
+    /// and the underlying [`io::Error`].
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>>;
 
     /// Attempts to reconstruct `self` from its reader and writer halves.
     ///
-    /// Returns [`JoinIoError`] preserving both halves if they did not originate
-    /// from the same [`SplitIo::split`] call.
+    /// Stateful split implementations return [`JoinIoError`] preserving both
+    /// halves if they did not originate from the same [`SplitIo::split`] call.
+    /// Stateless pair types (`(R, W)`, [`IoPair`], [`crate::NullIo`]) accept
+    /// any matching halves without origin checks.
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -135,8 +168,9 @@ pub trait SplitIo: Sized {
     ///
     /// # Panics
     ///
-    /// Panics if `reader` and `writer` did not originate from the same
-    /// [`SplitIo::split`] call.
+    /// Panics if [`SplitIo::try_join`] rejects `reader` and `writer` (for
+    /// stateful split implementations, when they did not originate from the
+    /// same [`SplitIo::split`] call).
     fn join(reader: Self::Reader, writer: Self::Writer) -> Self {
         match Self::try_join(reader, writer) {
             Ok(joined) => joined,
@@ -148,6 +182,18 @@ pub trait SplitIo: Sized {
 }
 
 /// Reader half of a split stream such as [`TcpStream`] or `UnixStream`.
+///
+/// # Security & Lifecycle Notes
+///
+/// - **Not a capability boundary**: `StreamReader` is an ergonomic directional
+///   handle, not a read-only security boundary. Because [`Self::as_stream`],
+///   [`AsRef`], and OS descriptor traits expose the underlying socket (and
+///   `&TcpStream` / `&UnixStream` implement both [`io::Read`] and
+///   [`io::Write`], plus `shutdown` and `set_nonblocking` on the shared open
+///   file description), holders of `StreamReader` can still write to or mutate
+///   the underlying stream.
+/// - **Descriptor lifetime**: When created from an owned stream via
+///   `try_clone()`, the socket remains open until both halves are dropped.
 #[derive(Debug)]
 pub struct StreamReader<S> {
     id: u64,
@@ -156,34 +202,41 @@ pub struct StreamReader<S> {
 
 impl<S> StreamReader<S> {
     /// Returns a shared reference to the underlying stream handle.
+    #[inline]
     pub fn as_stream(&self) -> &S {
         &self.stream
     }
 }
 
 impl<S> AsRef<S> for StreamReader<S> {
+    #[inline]
     fn as_ref(&self) -> &S {
         &self.stream
     }
 }
 
 impl<S: io::Read> io::Read for StreamReader<S> {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.read(buf)
     }
 
+    #[inline]
     fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
         self.stream.read_vectored(bufs)
     }
 
+    #[inline]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.stream.read_to_end(buf)
     }
 
+    #[inline]
     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
         self.stream.read_to_string(buf)
     }
 
+    #[inline]
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         self.stream.read_exact(buf)
     }
@@ -191,6 +244,7 @@ impl<S: io::Read> io::Read for StreamReader<S> {
 
 #[cfg(any(unix, target_os = "wasi"))]
 impl<S: AsFd> AsFd for StreamReader<S> {
+    #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
     }
@@ -198,6 +252,7 @@ impl<S: AsFd> AsFd for StreamReader<S> {
 
 #[cfg(any(unix, target_os = "wasi"))]
 impl<S: AsRawFd> AsRawFd for StreamReader<S> {
+    #[inline]
     fn as_raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
     }
@@ -205,6 +260,7 @@ impl<S: AsRawFd> AsRawFd for StreamReader<S> {
 
 #[cfg(windows)]
 impl<S: AsSocket> AsSocket for StreamReader<S> {
+    #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
         self.stream.as_socket()
     }
@@ -212,12 +268,25 @@ impl<S: AsSocket> AsSocket for StreamReader<S> {
 
 #[cfg(windows)]
 impl<S: AsRawSocket> AsRawSocket for StreamReader<S> {
+    #[inline]
     fn as_raw_socket(&self) -> RawSocket {
         self.stream.as_raw_socket()
     }
 }
 
 /// Writer half of a split stream such as [`TcpStream`] or `UnixStream`.
+///
+/// # Security & Lifecycle Notes
+///
+/// - **Not a capability boundary**: `StreamWriter` is an ergonomic directional
+///   handle, not a write-only security boundary. Because [`Self::as_stream`],
+///   [`AsRef`], and OS descriptor traits expose the underlying socket, holders
+///   of `StreamWriter` can still read from or mutate shared socket settings.
+/// - **Drop does not send EOF/FIN**: Dropping `StreamWriter` while its paired
+///   [`StreamReader`] is still alive only closes this half's duplicated OS
+///   descriptor; it does not send a TCP FIN or close the socket. Call
+///   `writer.as_stream().shutdown(std::net::Shutdown::Write)` explicitly when
+///   half-closing the write direction.
 #[derive(Debug)]
 pub struct StreamWriter<S> {
     id: u64,
@@ -226,34 +295,41 @@ pub struct StreamWriter<S> {
 
 impl<S> StreamWriter<S> {
     /// Returns a shared reference to the underlying stream handle.
+    #[inline]
     pub fn as_stream(&self) -> &S {
         &self.stream
     }
 }
 
 impl<S> AsRef<S> for StreamWriter<S> {
+    #[inline]
     fn as_ref(&self) -> &S {
         &self.stream
     }
 }
 
 impl<S: io::Write> io::Write for StreamWriter<S> {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.stream.write(buf)
     }
 
+    #[inline]
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.stream.write_vectored(bufs)
     }
 
+    #[inline]
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
 
+    #[inline]
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.stream.write_all(buf)
     }
 
+    #[inline]
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
         self.stream.write_fmt(args)
     }
@@ -261,6 +337,7 @@ impl<S: io::Write> io::Write for StreamWriter<S> {
 
 #[cfg(any(unix, target_os = "wasi"))]
 impl<S: AsFd> AsFd for StreamWriter<S> {
+    #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
     }
@@ -268,6 +345,7 @@ impl<S: AsFd> AsFd for StreamWriter<S> {
 
 #[cfg(any(unix, target_os = "wasi"))]
 impl<S: AsRawFd> AsRawFd for StreamWriter<S> {
+    #[inline]
     fn as_raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
     }
@@ -275,6 +353,7 @@ impl<S: AsRawFd> AsRawFd for StreamWriter<S> {
 
 #[cfg(windows)]
 impl<S: AsSocket> AsSocket for StreamWriter<S> {
+    #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
         self.stream.as_socket()
     }
@@ -282,11 +361,13 @@ impl<S: AsSocket> AsSocket for StreamWriter<S> {
 
 #[cfg(windows)]
 impl<S: AsRawSocket> AsRawSocket for StreamWriter<S> {
+    #[inline]
     fn as_raw_socket(&self) -> RawSocket {
         self.stream.as_raw_socket()
     }
 }
 
+#[inline]
 fn split_cloned<S>(
     stream: S,
     cloned: io::Result<S>,
@@ -309,11 +390,13 @@ fn split_cloned<S>(
     }
 }
 
+#[inline]
 fn split_shared<S: Copy>(stream: S) -> (StreamReader<S>, StreamWriter<S>) {
     let id = next_split_id();
     (StreamReader { id, stream }, StreamWriter { id, stream })
 }
 
+#[inline]
 fn try_join_stream<S>(
     reader: StreamReader<S>,
     writer: StreamWriter<S>,
@@ -325,15 +408,22 @@ fn try_join_stream<S>(
     Ok(writer.stream)
 }
 
+/// Duplicates the OS socket descriptor via [`TcpStream::try_clone`], consuming
+/// two file descriptors while split.
+///
+/// Dropping [`StreamWriter`] does not send TCP FIN while [`StreamReader`] is
+/// still alive; call `shutdown(Shutdown::Write)` explicitly when half-closing.
 impl SplitIo for TcpStream {
     type Reader = StreamReader<Self>;
     type Writer = StreamWriter<Self>;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         let cloned = self.try_clone();
         split_cloned(self, cloned)
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -346,10 +436,12 @@ impl SplitIo for &TcpStream {
     type Reader = StreamReader<Self>;
     type Writer = StreamWriter<Self>;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         Ok(split_shared(self))
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -358,16 +450,24 @@ impl SplitIo for &TcpStream {
     }
 }
 
+/// Duplicates the OS socket descriptor via [`UnixStream::try_clone`], consuming
+/// two file descriptors while split.
+///
+/// Dropping [`StreamWriter`] does not shut down the write direction while
+/// [`StreamReader`] is still alive; call `shutdown(Shutdown::Write)` explicitly
+/// when half-closing.
 #[cfg(unix)]
 impl SplitIo for UnixStream {
     type Reader = StreamReader<Self>;
     type Writer = StreamWriter<Self>;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         let cloned = self.try_clone();
         split_cloned(self, cloned)
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -381,10 +481,12 @@ impl SplitIo for &UnixStream {
     type Reader = StreamReader<Self>;
     type Writer = StreamWriter<Self>;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         Ok(split_shared(self))
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -397,10 +499,12 @@ impl<R: io::Read, W: io::Write> SplitIo for (R, W) {
     type Reader = R;
     type Writer = W;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         Ok(self)
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -469,66 +573,95 @@ impl IoPair<io::Stdin, io::Stdout> {
 }
 
 impl<R, W> From<(R, W)> for IoPair<R, W> {
+    #[inline]
     fn from((reader, writer): (R, W)) -> Self {
         Self { reader, writer }
     }
 }
 
 impl<R, W> From<IoPair<R, W>> for (R, W) {
+    #[inline]
     fn from(pair: IoPair<R, W>) -> Self {
         (pair.reader, pair.writer)
     }
 }
 
 impl<R: io::Read, W> io::Read for IoPair<R, W> {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reader.read(buf)
     }
 
+    #[inline]
     fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
         self.reader.read_vectored(bufs)
     }
 
+    #[inline]
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.reader.read_to_end(buf)
     }
 
+    #[inline]
     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
         self.reader.read_to_string(buf)
     }
 
+    #[inline]
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         self.reader.read_exact(buf)
     }
 }
 
 impl<R: io::BufRead, W> io::BufRead for IoPair<R, W> {
+    #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.reader.fill_buf()
     }
 
+    #[inline]
     fn consume(&mut self, amt: usize) {
         self.reader.consume(amt);
+    }
+
+    #[inline]
+    fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.reader.read_until(byte, buf)
+    }
+
+    #[inline]
+    fn skip_until(&mut self, byte: u8) -> io::Result<usize> {
+        self.reader.skip_until(byte)
+    }
+
+    #[inline]
+    fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.reader.read_line(buf)
     }
 }
 
 impl<R, W: io::Write> io::Write for IoPair<R, W> {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writer.write(buf)
     }
 
+    #[inline]
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.writer.write_vectored(bufs)
     }
 
+    #[inline]
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
 
+    #[inline]
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.writer.write_all(buf)
     }
 
+    #[inline]
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
         self.writer.write_fmt(args)
     }
@@ -538,10 +671,12 @@ impl<R: io::Read, W: io::Write> SplitIo for IoPair<R, W> {
     type Reader = R;
     type Writer = W;
 
+    #[inline]
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         Ok((self.reader, self.writer))
     }
 
+    #[inline]
     fn try_join(
         reader: Self::Reader,
         writer: Self::Writer,
@@ -853,5 +988,85 @@ mod test {
         assert_eq!(w.write(b"ok").unwrap(), 2);
         w.flush().unwrap();
         let _rejoined = NonDebugStream::join(r, w);
+    }
+
+    #[test]
+    fn io_pair_forwards_bufread_delimiters_and_split_ids_are_unique_across_batches() {
+        use std::collections::HashSet;
+
+        struct SpyBufRead {
+            inner: Cursor<Vec<u8>>,
+            read_until_calls: usize,
+            skip_until_calls: usize,
+            read_line_calls: usize,
+        }
+
+        impl Read for SpyBufRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl BufRead for SpyBufRead {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.inner.fill_buf()
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.inner.consume(amt);
+            }
+
+            fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+                self.read_until_calls += 1;
+                self.inner.read_until(byte, buf)
+            }
+
+            fn skip_until(&mut self, byte: u8) -> io::Result<usize> {
+                self.skip_until_calls += 1;
+                self.inner.skip_until(byte)
+            }
+
+            fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+                self.read_line_calls += 1;
+                self.inner.read_line(buf)
+            }
+        }
+
+        let spy = SpyBufRead {
+            inner: Cursor::new(b"a:skip:end\n".to_vec()),
+            read_until_calls: 0,
+            skip_until_calls: 0,
+            read_line_calls: 0,
+        };
+        let mut pair = IoPair::new(spy, Vec::<u8>::new());
+
+        let mut until = Vec::new();
+        assert_eq!(pair.read_until(b':', &mut until).unwrap(), 2);
+        assert_eq!(&until, b"a:");
+        assert_eq!(pair.skip_until(b':').unwrap(), 5);
+        let mut line = String::new();
+        assert_eq!(pair.read_line(&mut line).unwrap(), 4);
+        assert_eq!(line, "end\n");
+        assert_eq!(pair.as_reader().read_until_calls, 1);
+        assert_eq!(pair.as_reader().skip_until_calls, 1);
+        assert_eq!(pair.as_reader().read_line_calls, 1);
+
+        // Verify thread-local batch split IDs remain unique across threads and
+        // beyond a single batch boundary (> 1024 IDs per thread).
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                thread::spawn(|| {
+                    (0..=(SPLIT_ID_BATCH + 16))
+                        .map(|_| next_split_id())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for id in h.join().unwrap() {
+                assert!(seen.insert(id), "duplicate split id {id}");
+            }
+        }
     }
 }

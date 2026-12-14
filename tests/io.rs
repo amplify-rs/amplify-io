@@ -32,6 +32,12 @@ fn deque_traits_work_across_vec_deque_variants() {
     assert_eq!(cow.as_deque_ref().len(), 4);
     cow.as_deque_mut().push_back(99);
     assert_eq!(cow.as_deque_ref().len(), 5);
+
+    // `core::cell::Ref` and `RefMut` work under `no_std + alloc` without `std`.
+    let cell = core::cell::RefCell::new(VecDeque::from([1u8, 2]));
+    assert_eq!(cell.borrow().as_deque_ref().len(), 2);
+    cell.borrow_mut().as_deque_mut().push_back(3);
+    assert_eq!(cell.borrow().as_deque_ref().len(), 3);
 }
 
 #[cfg(feature = "std")]

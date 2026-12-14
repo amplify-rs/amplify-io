@@ -9,7 +9,7 @@ repository = "https://github.com/rust-amplify/amplify-io"
 homepage = "https://github.com/rust-amplify"
 documentation = "https://docs.rs/amplify_io"
 keywords = ["io", "stream", "counter", "split", "deque"]
-categories = ["asynchronous", "network-programming", "rust-patterns", "no-std"]
+categories = ["network-programming", "rust-patterns", "no-std"]
 readme = "README.md"
 license = "Apache-2.0"
 edition = "2024"
@@ -44,6 +44,7 @@ unused_lifetimes = "warn"
 unused_qualifications = "warn"
 
 [lints.clippy]
+cast_possible_truncation = "warn"
 dbg_macro = "warn"
 mem_forget = "warn"
 todo = "warn"

@@ -1,175 +1,95 @@
 # Security
 
-`confined` enforces collection-length bounds, not a complete memory or
-execution-time budget. Applications handling untrusted input must also limit
-the resources used by elements, iterators, hashers and deserializers.
+`amplify_io` provides zero-dependency I/O adapters, byte counters, stream
+splitting helpers, and `VecDeque`-backed cursors. It enforces
+`#![forbid(unsafe_code)]` and has no external runtime or build dependencies.
 
-The library uses `#![forbid(unsafe_code)]`. This does not audit dependencies,
-exclude unsafe code inside them, or guarantee absence of logic errors.
-`Cargo.lock` records the tested Git dependency revision for this repository,
-while downstream Git consumers resolve the `develop` branch unless locked in
-their own `Cargo.lock`; neither is an audit result or a statement about
-dependency advisories.
+Forbidding `unsafe` in this crate does not guarantee the absence of logic bugs,
+resource exhaustion, or OS-level failures, nor does it establish application
+memory, file-descriptor, or execution-time budgets. Applications processing
+untrusted I/O or seek offsets must impose appropriate resource limits.
 
-## Length and capacity guarantees
+## Byte counters (`ReadCounter`, `WriteCounter`, `IoCounter`)
 
-- Confinement checks `MIN_LEN..=MAX_LEN`. UTF-8 strings are confined by bytes,
-  not characters, using O(1) byte length. Other supported collections count
-  items; an item's nested allocations are not bounded by the outer length.
-- Native capacity and confinement are separate limits. Checked growth of
-  fixed-capacity heapless storage returns `Error::CapacityExceeded { len }`
-  rather than panicking when the native storage is full. Checked `push`,
-  `extend`, `insert` and `entry` respect both limits.
-- On supported reservable collections, `try_reserve(additional)` rejects a
-  request exceeding the remaining confinement allowance before fallible
-  native reservation. `try_with_capacity(cap)` and
-  `try_with_capacity_in(cap, allocator)` cap the initial reservation request
-  at `MAX_LEN`. Native allocators may round capacity upward, so a length
-  bound is not an exact allocation-byte limit.
-- Borrowed slices, UTF-8 strings and ASCII strings are length-checked before
-  copying. Iterator construction is lazy: it does not reserve from untrusted
-  size hints or preallocate `MIN_LEN`. Checked hex decoding similarly bounds
-  growth without trusting allocation hints. Hex formatting streams without
-  an intermediate allocation, although the output consumer may allocate.
-- `extend` is not transactional: successfully inserted items remain if a
-  later item fails. Handle errors without assuming the entire operation was
-  rolled back.
+- **64-bit accounting**: Byte counts are tracked as private `u64` fields,
+  preventing 4 GiB overflow on 32-bit targets and ensuring counts only change
+  through I/O operations, `reset*()`, or explicit constructors (`with_count` /
+  `with_counts`).
+- **Overflow protection**: Arithmetic overflow past `u64::MAX` is reported as
+  `io::ErrorKind::OutOfMemory` rather than panicking or wrapping. `BufRead::fill_buf`
+  checks for remaining counter capacity before calling the inner reader so it
+  does not perform unnecessary blocking I/O once maxed out.
+- **Validation of inner `Read`/`Write` implementations**: Counters reject inner
+  implementations that report more bytes than the requested buffer slice or
+  vectored total, or non-zero bytes on empty buffers, with
+  `io::ErrorKind::InvalidData`. Vectored operations use checked arithmetic to
+  detect overflowing slice-length totals and fall back to a single bounded slice.
+- **Bypass methods**: `as_reader_mut()`, `as_writer_mut()`, and `as_stream_mut()`
+  expose mutable access to the wrapped handle; I/O performed directly through
+  those references bypasses byte counting.
 
-## Remaining resource risks
+## `CursorDeque` and `AsDequeMut`
 
-**Allocation can still abort.** Trees, linked lists and ASCII strings lack
-fallible upstream reservation. Their growth may abort on OOM even through a
-checked confinement method. `Clone`, `From`, `Default` and explicit infallible
-constructors retain the behavior of the inner collection. Basic convenience
-constructors such as `new()` and `with()` are not general fallible resource
-APIs; `with()` can panic when fixed capacity is insufficient. Prefer checked
-construction and fallible reservation where available.
+- **Checked positions and fallible allocation**: `CursorDeque::write` and
+  `CursorDeque::write_vectored` validate `u64` addition and `usize::try_from`
+  bounds before touching the underlying buffer, returning
+  `io::ErrorKind::InvalidInput` on overflow or unaddressable positions. Growth
+  uses `VecDeque::try_reserve`, mapping capacity overflow and allocator failures
+  to `io::ErrorKind::OutOfMemory` instead of panicking or aborting. Empty writes
+  short-circuit with `Ok(0)` without allocating or resizing.
+- **Saturating consumption**: `BufRead::consume` uses `u64::saturating_add` to
+  prevent debug panics or release wrap-around near `u64::MAX`.
+- **Untrusted seek offsets**: Seeking past the end of a `CursorDeque` is
+  permitted (matching `std::io::Cursor`), and a subsequent non-empty write
+  zero-pads the gap up to the seek position. When seek offsets originate from
+  untrusted input, callers must enforce an explicit maximum buffer length before
+  writing to prevent excessive allocation within available RAM.
+- **Copy-on-Write cloning**: `AsDequeMut` implementations for `Rc<VecDeque<T>>`,
+  `Arc<VecDeque<T>>`, and `Cow<'_, VecDeque<T>>` clone the entire buffer on
+  mutation when shared or borrowed. `CursorDeque` validates empty and
+  out-of-bounds writes before invoking `as_deque_mut()`, but valid writes still
+  trigger CoW cloning.
 
-An item which a set already holds, and a key which a map already holds, add
-nothing, so checked `push`, `extend`, `insert` and `entry` handle them without
-asking the hash table for room: the table is not reallocated, and the
-operation does not depend on the allocator. A new item in a table without
-spare capacity is reported as `Error::CapacityExceeded { len }` when the
-allocation is refused.
+## Stream splitting (`SplitIo`, `StreamReader`, `StreamWriter`, `IoPair`)
 
-`FromHex` also retains `Vec::push` allocation semantics: the upstream
-`hex::Error` type cannot represent allocation failure. Decoding validates
-actual length and ignores iterator size hints, but allocation can still abort.
+- **File descriptor duplication**: `TcpStream::split` and `UnixStream::split`
+  duplicate the OS socket descriptor via `try_clone()`, consuming two file
+  descriptors per split stream until one half is dropped or rejoined. Under
+  tight `RLIMIT_NOFILE` limits this halves maximum concurrent split connections
+  and may fail with `EMFILE` (returned inside `SplitIoError` with the original
+  stream preserved).
+- **Drop and shutdown semantics**: Dropping `StreamWriter` while `StreamReader`
+  remains alive does not close the socket or send a TCP FIN because the peer
+  descriptor stays open. Call `writer.as_stream().shutdown(Shutdown::Write)`
+  explicitly when half-closing the write direction.
+- **Not a capability boundary**: `StreamReader` and `StreamWriter` are ergonomic
+  directional handles, not security isolation boundaries. Both expose
+  `as_stream()`, `AsRef<S>`, and OS descriptor traits (`AsFd`/`AsRawFd` on Unix
+  and WASI; `AsSocket`/`AsRawSocket` on Windows), allowing callers with either
+  half to read, write, shut down, or change shared open-file-description flags
+  such as `O_NONBLOCK`. Do not hand a split half to untrusted code assuming
+  read-only or write-only enforcement.
+- **`try_join` origin checks**: Stateful split implementations (`TcpStream`,
+  `&TcpStream`, `UnixStream`, `&UnixStream`, and `IoCounter` wrapping them)
+  verify that both halves came from the same `split()` call. Stateless pair
+  implementations (`(R, W)`, `IoPair<R, W>`, `NullIo`) accept any halves of the
+  matching types.
 
-**B-tree splitting avoids an upstream panic-safety defect.** On Rust 1.100,
-a panicking comparator during a multi-level native `BTreeMap::split_off`
-can corrupt the tree ([rust-lang/rust#158165](https://github.com/rust-lang/rust/issues/158165)).
-The confined implementation never calls it: it checks both resulting lengths,
-builds the right-hand map by cloning, then removes the original suffix without
-comparisons. Consequently `split_off` requires `K: Clone, V: Clone` and uses
-additional memory. Comparison or clone panics leave the original unchanged;
-a destructor panic can leave partial removal, always above the lower bound.
-Regression tests inject a panic at every comparison in both small and
-multi-level trees. This protection does not apply to a map after `release()`.
-The bounds of the right-hand map are checked once more for the map really
-built from the clones, before anything is removed: keys whose `Eq` disagrees
-with their `Ord` are merged while the clones are collected, so the built map
-can be shorter than the number of the entries split off.
+## `IoError`
 
-**B-tree appending moves entries one by one.** On Rust 1.100, a destructor of
-a replaced value which panics inside the native `BTreeMap::append` leaves the
-map without the entry of the shared key, which can take it below the lower
-bound. The confined implementation never calls it: after checking the upper
-bound, it pops the entries of the source map and inserts them, so a value is
-replaced before the previous one is dropped. This takes `O(m log(n + m))`
-comparisons for `m` appended entries. If a comparison or a destructor panics,
-the entries moved so far stay in the map and the rest stays in the source.
-
-**Map retention is repaired after a panic.** `indexmap::IndexMap` and
-`heapless::IndexMap` rebuild their index table only at the end of `retain`.
-When the predicate, or a destructor of a removed entry, panics in the middle,
-the table keeps pointing to entries which were moved or removed. Lookups
-then return wrong entries or panic, the reported length disagrees with the
-content, and `heapless` 0.9.3 reads its storage out of bounds without a
-check in release builds, which is undefined behaviour reachable from safe
-code. Confined `retain` and `try_retain` run a second pass which keeps every
-entry while such a panic unwinds; it makes the map rebuild its table. The
-repair covers these two methods only: a wrapped map which is released and
-used directly has the upstream behaviour.
-
-One step of that unwinding is outside the control of this crate.
-`heapless::Vec::retain_mut`, on which `heapless::IndexMap::retain` and
-`heapless::LinearMap::retain` are built, has a guard which moves the entries
-not processed yet when a panic unwinds through it. In `heapless` 0.9.3 the
-guard reads through a pointer which it has just invalidated by borrowing the
-vector mutably. Miri reports this as undefined behaviour under its default
-Stacked Borrows aliasing model and accepts it under Tree Borrows; no
-miscompilation is known. It happens when a panic leaves entries to move: a
-panic of the predicate after an entry was removed, or of a destructor of a
-removed entry which is not the last one. The tests of this path are skipped
-by the default Miri run and executed with `-Zmiri-tree-borrows` instead.
-
-**Deserialization constructs first.** Generic serde `Deserialize` validates
-confinement only after constructing the inner collection `C`. Rejecting an
-oversized result does not undo the memory or CPU already spent constructing
-it. Configure input-byte, nesting, collection-length and other resource limits
-in the deserializer or an application-specific bounded parser.
-
-**Iteration is not time-bounded.** Duplicate set items and existing map keys
-have zero growth, so checked `push` / `extend` accept them at `MAX_LEN`.
-An infinite iterator of duplicates, or another valid non-growing iterator,
-need not terminate. Iterator production itself can also be arbitrarily
-expensive. Impose item-processing budgets, timeouts or cancellation separately
-when input is untrusted.
-
-**Hashing can be adversarial.** Hashbrown's default hasher is not resistant to
-hash-collision denial of service. For hostile keys, explicitly choose a
-keyed/randomized hasher designed for that threat model, with appropriate key
-generation. The same consideration applies to custom hashers used by
-`indexmap` or other collections. A maximum entry count does not bound hashing
-or key-comparison work.
-
-**Custom collection contracts matter.** `ItemLen` inherits `Item` from
-`collections::CollectionBase`. Its length, item-size, growth and mutation hooks
-must accurately describe the collection. The default `try_push` calls
-infallible `CollectionBase::push`; capacity-limited implementations need a
-fallible override. `prepare_entry` must provide native room before an
-infallible entry insertion is exposed. Incorrect custom length/growth,
-mutation or entry behavior can invalidate confinement guarantees.
-
-The length which an item adds must not depend on anything which can be
-changed while the item is in the collection: through interior mutability, or
-through a mutable reference to the item or to a map value. `iter_mut`,
-`get_mut`, `values_mut`, entries and mutable indexing hand such references
-out without a check. For a map whose entries add different lengths, `entry`
-gives out a vacant entry only when `MAX_ITEM_LEN` fits the room left, and
-`try_retain` with a lower bound counts each removal as `MAX_ITEM_LEN`, since
-neither of them knows the length of the entry. Both are exact for the
-built-in maps, where an entry adds one. Keys must implement `Eq`, `Ord` and
-`Hash` consistently and deterministically; the growth of a set or a map is
-predicted with a lookup before the item is added.
-
-When `CollectionMap::retain` of a map unwinds from a panic, confined `retain`
-and `try_retain` call it once more with a predicate which keeps every entry,
-to let the map repair itself. A custom map must accept this call in the state
-which its own `retain` leaves behind: a second panic there aborts the process.
+- `IoError` stores bare `ErrorKind` and raw OS error codes inline without heap
+  allocation, and shares custom `std::io::Error` values behind `Arc` so `Clone`
+  is O(1) and lossless, `raw_os_error()` is preserved across round-trips, and
+  `Error::source()` is forwarded.
+- `Hash` hashes structured discriminants, `ErrorKind`, and length/delimiter-framed
+  strings via `str::hash`, avoiding composite-key boundary collisions.
 
 ## Feature and platform boundaries
 
-Default features are `std` + `hex`, and `std` implies `alloc`. With defaults
-disabled, the core wrapper and the `heapless`, `serde` and `hex` features do
-not require allocation. `ascii`, `indexmap` and `hashbrown` imply `alloc`.
-
-`ascii` + `serde` compiles without `std`, but does not enable ASCII
-serialization. The separate `ascii-serde` feature enables `ascii/serde` and
-requires `std` because ASCII 1.1's serde code unconditionally imports it.
-The `all` feature includes this std-only integration.
-
-ASCII 1.1 also imports `alloc::sync::Arc` without a target-atomic guard.
-Consequently `ascii` is unavailable on Cortex-M0 (`thumbv6m-none-eabi`), even
-without serde. The core, heapless and non-ASCII allocating integrations do not
-have that restriction. ASCII is cross-checked on Cortex-M4 instead.
-
-The Cortex-M CI checks and allocator-free example link smoke checks cover
-`thumbv6m-none-eabi` and `thumbv7em-none-eabi`; they do not execute on hardware.
-Checks with `alloc` enabled do not supply a device allocator or establish a
-runtime memory budget. Neither CI configuration nor this document constitutes
-an independent security audit or a claim that validation has completed.
+- Default features: `std` (which implies `alloc`).
+- `--no-default-features --features alloc`: `no_std` + `alloc`, providing
+  `AsDequeRef` and `AsDequeMut` (including `core::cell::Ref` and `RefMut`).
+- `--no-default-features`: `no_std` without allocation (no items enabled).
 
 ## Reporting Security Issues
 
@@ -192,11 +112,11 @@ Please include the requested information listed below (as much as you can
 provide) to help us better understand the nature and scope of the possible
 issue:
 
-* Type of issue (e.g. confinement bypass, unexpected panic or resource exhaustion)
+* Type of issue (e.g. integer overflow/truncation, unexpected panic, resource exhaustion, or counter/split invariant violation)
 * Full paths of source file(s) related to the manifestation of the issue
 * The location of the affected source code (tag/branch/commit or direct URL)
-* Rust toolchain, target, enabled features and dependency revisions
-* Collection type, confinement bounds, allocator/hasher and native capacity
+* Rust toolchain, target architecture, and enabled features
+* Affected type or trait (`CursorDeque`, `IoError`, `ReadCounter`, `WriteCounter`, `IoCounter`, `SplitIo`, etc.)
 * Any other configuration required to reproduce the issue
 * Step-by-step instructions to reproduce the issue
 * Proof-of-concept or exploit code (if possible)

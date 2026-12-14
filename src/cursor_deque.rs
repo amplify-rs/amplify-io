@@ -23,7 +23,7 @@
 use core::cmp;
 use core::fmt::{self, Debug, Formatter};
 use alloc::collections::VecDeque;
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 
 use super::deques::{AsDequeMut, AsDequeRef};
 
@@ -46,16 +46,19 @@ impl<T: AsDequeRef<u8>> CursorDeque<T> {
     /// Creates a new cursor wrapping the provided underlying in-memory buffer.
     ///
     /// Cursor initial position is 0.
+    #[inline]
     pub fn new(inner: T) -> CursorDeque<T> {
         CursorDeque { inner, pos: 0 }
     }
 
     /// Consumes this cursor, returning the underlying value.
+    #[inline]
     pub fn into_inner(self) -> T {
         self.inner
     }
 
     /// Gets a reference to the underlying value in this cursor.
+    #[inline]
     pub fn get_ref(&self) -> &T {
         &self.inner
     }
@@ -64,26 +67,31 @@ impl<T: AsDequeRef<u8>> CursorDeque<T> {
     ///
     /// Care should be taken to avoid modifying the internal I/O state of the
     /// underlying value as it may corrupt this cursor's position.
+    #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 
     /// Returns the current position of this cursor.
+    #[inline]
     pub fn position(&self) -> u64 {
         self.pos
     }
 
     /// Sets the position of this cursor.
+    #[inline]
     pub fn set_position(&mut self, pos: u64) {
         self.pos = pos;
     }
 
     /// Checks if the underlying `VecDeque` is empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.as_deque_ref().is_empty()
     }
 }
 
+#[inline]
 fn cursor_seek(pos: &mut u64, len: u64, style: SeekFrom) -> io::Result<u64> {
     let (base_pos, offset) = match style {
         SeekFrom::Start(n) => {
@@ -96,7 +104,7 @@ fn cursor_seek(pos: &mut u64, len: u64, style: SeekFrom) -> io::Result<u64> {
     let new_pos = if offset >= 0 {
         base_pos.checked_add(offset as u64)
     } else {
-        base_pos.checked_sub((offset.wrapping_neg()) as u64)
+        base_pos.checked_sub(offset.wrapping_neg() as u64)
     };
     match new_pos {
         Some(n) => {
@@ -110,50 +118,156 @@ fn cursor_seek(pos: &mut u64, len: u64, style: SeekFrom) -> io::Result<u64> {
     }
 }
 
+#[inline]
+fn remaining_slices(pos: u64, inner: &VecDeque<u8>) -> (&[u8], &[u8]) {
+    let Ok(pos_idx) = usize::try_from(pos) else {
+        return (&[], &[]);
+    };
+    if pos_idx >= inner.len() {
+        return (&[], &[]);
+    }
+    let (s1, s2) = inner.as_slices();
+    if pos_idx < s1.len() {
+        (&s1[pos_idx..], s2)
+    } else {
+        (&s2[pos_idx - s1.len()..], &[])
+    }
+}
+
+#[inline]
 fn cursor_read(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut [u8]) -> io::Result<usize> {
-    let len = inner.len() as u64;
-    if *pos >= len {
+    let (first, second) = remaining_slices(*pos, inner);
+    if first.is_empty() || buf.is_empty() {
         return Ok(0);
     }
-    let pos_idx = *pos as usize;
-    let n = cmp::min(buf.len(), (len - *pos) as usize);
-    let (s1, s2) = inner.as_slices();
-
-    let mut written = 0;
-    if pos_idx < s1.len() {
-        let to_read = cmp::min(n, s1.len() - pos_idx);
-        buf[..to_read].copy_from_slice(&s1[pos_idx..pos_idx + to_read]);
-        written += to_read;
+    let n1 = cmp::min(buf.len(), first.len());
+    buf[..n1].copy_from_slice(&first[..n1]);
+    let mut written = n1;
+    if written < buf.len() && !second.is_empty() {
+        let n2 = cmp::min(buf.len() - written, second.len());
+        buf[written..written + n2].copy_from_slice(&second[..n2]);
+        written += n2;
     }
-
-    if written < n {
-        let to_read = n - written;
-        let s2_pos = if pos_idx < s1.len() {
-            0
-        } else {
-            pos_idx - s1.len()
-        };
-        buf[written..written + to_read].copy_from_slice(&s2[s2_pos..s2_pos + to_read]);
-        written += to_read;
-    }
-
-    *pos += written as u64;
+    *pos = pos.saturating_add(written as u64);
     Ok(written)
 }
 
-fn cursor_fill_buf(pos: u64, inner: &VecDeque<u8>) -> io::Result<&[u8]> {
-    let len = inner.len() as u64;
-    if pos >= len {
-        return Ok(&[]);
+fn cursor_read_to_end(
+    pos: &mut u64,
+    inner: &VecDeque<u8>,
+    buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let (first, second) = remaining_slices(*pos, inner);
+    let remaining = first.len() + second.len();
+    if remaining == 0 {
+        return Ok(0);
     }
-    let pos_idx = pos as usize;
-    let (s1, s2) = inner.as_slices();
+    buf.try_reserve(remaining)
+        .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+    buf.extend_from_slice(first);
+    buf.extend_from_slice(second);
+    *pos = pos.saturating_add(remaining as u64);
+    Ok(remaining)
+}
 
-    if pos_idx < s1.len() {
-        Ok(&s1[pos_idx..])
-    } else {
-        Ok(&s2[pos_idx - s1.len()..])
+#[inline]
+fn utf8_char_width(lead: u8) -> Option<usize> {
+    match lead {
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
     }
+}
+
+#[inline]
+fn invalid_utf8_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
+}
+
+fn cursor_read_to_string(
+    pos: &mut u64,
+    inner: &VecDeque<u8>,
+    buf: &mut String,
+) -> io::Result<usize> {
+    let (first, second) = remaining_slices(*pos, inner);
+    let remaining = first.len() + second.len();
+    if remaining == 0 {
+        return Ok(0);
+    }
+
+    if second.is_empty() {
+        let Ok(valid) = core::str::from_utf8(first) else {
+            *pos = pos.saturating_add(remaining as u64);
+            return Err(invalid_utf8_error());
+        };
+        buf.try_reserve(remaining)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        buf.push_str(valid);
+        *pos = pos.saturating_add(remaining as u64);
+        return Ok(remaining);
+    }
+
+    match core::str::from_utf8(first) {
+        Ok(s1) => {
+            let Ok(s2) = core::str::from_utf8(second) else {
+                *pos = pos.saturating_add(remaining as u64);
+                return Err(invalid_utf8_error());
+            };
+            buf.try_reserve(remaining)
+                .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+            buf.push_str(s1);
+            buf.push_str(s2);
+        }
+        Err(err) if err.error_len().is_none() => {
+            let valid_up_to = err.valid_up_to();
+            let prefix = core::str::from_utf8(&first[..valid_up_to])
+                .expect("Utf8Error::valid_up_to guarantees valid UTF-8 prefix");
+            let tail = &first[valid_up_to..];
+            let Some(char_len) = tail.first().copied().and_then(utf8_char_width) else {
+                *pos = pos.saturating_add(remaining as u64);
+                return Err(invalid_utf8_error());
+            };
+            let Some(need) = char_len.checked_sub(tail.len()) else {
+                *pos = pos.saturating_add(remaining as u64);
+                return Err(invalid_utf8_error());
+            };
+            if need == 0 || second.len() < need {
+                *pos = pos.saturating_add(remaining as u64);
+                return Err(invalid_utf8_error());
+            }
+            let mut bridge = [0u8; 4];
+            bridge[..tail.len()].copy_from_slice(tail);
+            bridge[tail.len()..char_len].copy_from_slice(&second[..need]);
+            let (Ok(bridge_str), Ok(rest_str)) = (
+                core::str::from_utf8(&bridge[..char_len]),
+                core::str::from_utf8(&second[need..]),
+            ) else {
+                *pos = pos.saturating_add(remaining as u64);
+                return Err(invalid_utf8_error());
+            };
+            buf.try_reserve(remaining)
+                .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+            buf.push_str(prefix);
+            buf.push_str(bridge_str);
+            buf.push_str(rest_str);
+        }
+        Err(_) => {
+            *pos = pos.saturating_add(remaining as u64);
+            return Err(invalid_utf8_error());
+        }
+    }
+
+    *pos = pos.saturating_add(remaining as u64);
+    Ok(remaining)
+}
+
+#[inline]
+fn cursor_fill_buf(pos: u64, inner: &VecDeque<u8>) -> io::Result<&[u8]> {
+    Ok(remaining_slices(pos, inner).0)
 }
 
 impl<T: AsDequeRef<u8> + Debug> Debug for CursorDeque<T> {
@@ -166,55 +280,161 @@ impl<T: AsDequeRef<u8> + Debug> Debug for CursorDeque<T> {
 }
 
 impl<T: AsDequeRef<u8>> Seek for CursorDeque<T> {
+    #[inline]
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
         cursor_seek(&mut self.pos, self.inner.as_deque_ref().len() as u64, style)
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.pos)
     }
 }
 
 impl<T: AsDequeRef<u8>> Read for CursorDeque<T> {
+    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         cursor_read(&mut self.pos, self.inner.as_deque_ref(), buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let inner = self.inner.as_deque_ref();
+        let mut total = 0usize;
+        for buf in bufs {
+            let n = cursor_read(&mut self.pos, inner, buf)?;
+            total += n;
+            if n < buf.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        cursor_read_to_end(&mut self.pos, self.inner.as_deque_ref(), buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        cursor_read_to_string(&mut self.pos, self.inner.as_deque_ref(), buf)
     }
 }
 
 impl<T: AsDequeRef<u8>> BufRead for CursorDeque<T> {
+    #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         cursor_fill_buf(self.pos, self.inner.as_deque_ref())
     }
 
+    #[inline]
     fn consume(&mut self, amt: usize) {
-        self.pos += amt as u64;
+        self.pos = self.pos.saturating_add(amt as u64);
     }
 }
 
-fn vecdeque_write(pos: &mut u64, inner: &mut VecDeque<u8>, buf: &[u8]) -> io::Result<usize> {
-    let len = inner.len() as u64;
+#[inline]
+fn validate_write_bounds(pos: u64, len: usize) -> io::Result<(usize, u64, usize)> {
+    let len_u64 = u64::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "write position overflow"))?;
     let end = pos
-        .checked_add(buf.len() as u64)
+        .checked_add(len_u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write position overflow"))?;
-
-    if *pos > len {
-        inner.resize((*pos) as usize, 0);
+    let end_idx = usize::try_from(end).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "write position exceeds addressable memory",
+        )
+    })?;
+    if isize::try_from(end_idx).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "write buffer capacity overflow",
+        ));
     }
+    let pos_idx = usize::try_from(pos).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "write position exceeds addressable memory",
+        )
+    })?;
+    Ok((pos_idx, end, end_idx))
+}
 
-    let pos_idx = (*pos) as usize;
-    for (i, byte) in buf.iter().enumerate() {
-        if pos_idx + i < inner.len() {
-            inner[pos_idx + i] = *byte;
-        } else {
-            inner.push_back(*byte);
+fn reserve_and_zero_pad(
+    inner: &mut VecDeque<u8>,
+    pos_idx: usize,
+    end_idx: usize,
+) -> io::Result<()> {
+    let additional = end_idx.saturating_sub(inner.len());
+    if additional > 0 {
+        inner
+            .try_reserve(additional)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+    }
+    if pos_idx > inner.len() {
+        inner.resize(pos_idx, 0);
+    }
+    Ok(())
+}
+
+fn write_reserved_slice(inner: &mut VecDeque<u8>, pos_idx: usize, buf: &[u8]) {
+    let overwrite = cmp::min(buf.len(), inner.len() - pos_idx);
+    if overwrite > 0 {
+        let (s1, s2) = inner.as_mut_slices();
+        let mut written = 0;
+        if pos_idx < s1.len() {
+            let to_write = cmp::min(overwrite, s1.len() - pos_idx);
+            s1[pos_idx..pos_idx + to_write].copy_from_slice(&buf[..to_write]);
+            written += to_write;
+        }
+        if written < overwrite {
+            let to_write = overwrite - written;
+            let s2_pos = pos_idx.saturating_sub(s1.len());
+            s2[s2_pos..s2_pos + to_write].copy_from_slice(&buf[written..written + to_write]);
         }
     }
-
-    *pos = end;
-    Ok(buf.len())
+    if overwrite < buf.len() {
+        inner.extend(&buf[overwrite..]);
+    }
 }
 
 impl<T: AsDequeMut<u8>> Write for CursorDeque<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        vecdeque_write(&mut self.pos, self.inner.as_deque_mut(), buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (pos_idx, end, end_idx) = validate_write_bounds(self.pos, buf.len())?;
+        let inner = self.inner.as_deque_mut();
+        reserve_and_zero_pad(inner, pos_idx, end_idx)?;
+        write_reserved_slice(inner, pos_idx, buf);
+        self.pos = end;
+        Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut total_len = 0usize;
+        for slice in bufs {
+            total_len = total_len.checked_add(slice.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "write position overflow")
+            })?;
+        }
+        if total_len == 0 {
+            return Ok(0);
+        }
+        let (pos_idx, end, end_idx) = validate_write_bounds(self.pos, total_len)?;
+        let inner = self.inner.as_deque_mut();
+        reserve_and_zero_pad(inner, pos_idx, end_idx)?;
+        let mut cur_pos = pos_idx;
+        for slice in bufs {
+            if !slice.is_empty() {
+                write_reserved_slice(inner, cur_pos, slice);
+                cur_pos += slice.len();
+            }
+        }
+        self.pos = end;
+        Ok(total_len)
+    }
+
+    #[inline]
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -474,5 +694,178 @@ mod test {
         let mut buf = [0u8; 4];
         cursor.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [20, 21, 22, 23]);
+    }
+
+    fn make_fragmented_deque(data: &[u8], split_at: usize) -> VecDeque<u8> {
+        let cap = (data.len() + 4).next_power_of_two();
+        let mut vd = VecDeque::with_capacity(cap);
+        let pad = cap - split_at;
+        for _ in 0..pad {
+            vd.push_back(0);
+        }
+        for _ in 0..pad {
+            vd.pop_front();
+        }
+        for &b in data {
+            vd.push_back(b);
+        }
+        let (s1, s2) = vd.as_slices();
+        assert_eq!(s1.len(), split_at);
+        assert_eq!(s2.len(), data.len() - split_at);
+        vd
+    }
+
+    #[test]
+    fn test_cursor_deque_write_overflow_oom_empty_and_cow() {
+        use std::borrow::Cow;
+
+        // Empty writes past EOF must not allocate or resize.
+        let mut cursor = CursorDeque::new(VecDeque::<u8>::new());
+        cursor.set_position(10_000);
+        assert_eq!(cursor.write(&[]).unwrap(), 0);
+        assert!(cursor.is_empty());
+        assert_eq!(cursor.get_ref().capacity(), 0);
+        assert_eq!(cursor.position(), 10_000);
+        assert_eq!(cursor.write_vectored(&[IoSlice::new(&[])]).unwrap(), 0);
+        assert!(cursor.is_empty());
+
+        // Empty write at u64::MAX succeeds without overflow.
+        cursor.set_position(u64::MAX);
+        assert_eq!(cursor.write(&[]).unwrap(), 0);
+        assert_eq!(
+            cursor.write(b"a").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(cursor.is_empty());
+
+        // Near u64::MAX non-empty write fails gracefully without panic or OOM abort.
+        cursor.set_position(u64::MAX - 10);
+        let kind = cursor.write(b"a").unwrap_err().kind();
+        assert!(matches!(
+            kind,
+            io::ErrorKind::OutOfMemory | io::ErrorKind::InvalidInput
+        ));
+        assert!(cursor.is_empty());
+        assert_eq!(cursor.position(), u64::MAX - 10);
+
+        let kind = cursor
+            .write_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")])
+            .unwrap_err()
+            .kind();
+        assert!(matches!(
+            kind,
+            io::ErrorKind::OutOfMemory | io::ErrorKind::InvalidInput
+        ));
+        assert!(cursor.is_empty());
+
+        // Copy-on-Write containers must not clone on empty or invalid writes.
+        let shared = Rc::new(VecDeque::from([1u8, 2, 3]));
+        let mut rc_cursor = CursorDeque::new(Rc::clone(&shared));
+        assert_eq!(rc_cursor.write(&[]).unwrap(), 0);
+        assert!(Rc::ptr_eq(&shared, rc_cursor.get_ref()));
+        assert_eq!(
+            rc_cursor.write_vectored(&[IoSlice::new(&[])]).unwrap(),
+            0
+        );
+        assert!(Rc::ptr_eq(&shared, rc_cursor.get_ref()));
+        rc_cursor.set_position(u64::MAX);
+        assert_eq!(
+            rc_cursor.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(Rc::ptr_eq(&shared, rc_cursor.get_ref()));
+        rc_cursor.set_position(u64::MAX - 10);
+        assert!(rc_cursor.write(b"x").is_err());
+        assert!(Rc::ptr_eq(&shared, rc_cursor.get_ref()));
+
+        let backing = VecDeque::from([1u8, 2, 3]);
+        let mut cow_cursor = CursorDeque::new(Cow::Borrowed(&backing));
+        assert_eq!(cow_cursor.write(&[]).unwrap(), 0);
+        assert!(matches!(cow_cursor.get_ref(), Cow::Borrowed(_)));
+        cow_cursor.set_position(u64::MAX);
+        assert!(cow_cursor.write(b"x").is_err());
+        assert!(matches!(cow_cursor.get_ref(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_cursor_deque_consume_saturates() {
+        let mut cursor = CursorDeque::new(VecDeque::from([1u8, 2, 3]));
+        cursor.set_position(u64::MAX - 2);
+        cursor.consume(10);
+        assert_eq!(cursor.position(), u64::MAX);
+        cursor.consume(usize::MAX);
+        assert_eq!(cursor.position(), u64::MAX);
+        assert_eq!(cursor.fill_buf().unwrap(), b"");
+        assert_eq!(cursor.read(&mut [0u8; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_cursor_deque_bulk_vectored_and_utf8_bridge() {
+        // stream_position + read_to_end + read_vectored across wrap boundary.
+        let vd = make_fragmented_deque(b"abcdefghij", 4);
+        let mut cursor = CursorDeque::new(vd);
+        cursor.set_position(2);
+        assert_eq!(cursor.stream_position().unwrap(), 2);
+
+        let mut p1 = [0u8; 3];
+        let mut p2 = [0u8; 2];
+        let n = cursor
+            .read_vectored(&mut [
+                IoSliceMut::new(&mut []),
+                IoSliceMut::new(&mut p1),
+                IoSliceMut::new(&mut p2),
+            ])
+            .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(&p1, b"cde");
+        assert_eq!(&p2, b"fg");
+        assert_eq!(cursor.stream_position().unwrap(), 7);
+
+        let mut tail = Vec::new();
+        assert_eq!(cursor.read_to_end(&mut tail).unwrap(), 3);
+        assert_eq!(&tail, b"hij");
+        assert_eq!(cursor.read_to_end(&mut tail).unwrap(), 0);
+
+        // write_vectored overwriting across s1/s2 and extending.
+        let vd = make_fragmented_deque(b"01234567", 3);
+        let mut cursor = CursorDeque::new(vd);
+        cursor.set_position(2);
+        let written = cursor
+            .write_vectored(&[
+                IoSlice::new(b""),
+                IoSlice::new(b"AB"),
+                IoSlice::new(b"CDEFGH"),
+            ])
+            .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(cursor.position(), 10);
+        let result: Vec<u8> = cursor.into_inner().into_iter().collect();
+        assert_eq!(&result, b"01ABCDEFGH");
+
+        // read_to_string across every possible split point of 2-, 3-, and 4-byte UTF-8 chars.
+        let text = "aé€🦀z";
+        let bytes = text.as_bytes();
+        for split_at in 1..bytes.len() {
+            let vd = make_fragmented_deque(bytes, split_at);
+            let mut cursor = CursorDeque::new(vd);
+            let mut out = String::from("pre:");
+            let n = cursor.read_to_string(&mut out).unwrap();
+            assert_eq!(n, bytes.len());
+            assert_eq!(out, format!("pre:{text}"));
+            assert_eq!(cursor.position(), bytes.len() as u64);
+        }
+
+        // Invalid UTF-8 across boundary preserves destination String.
+        let bad = [b'a', 0xF0, 0x9F, 0xFF, b'z'];
+        for split_at in 1..bad.len() {
+            let vd = make_fragmented_deque(&bad, split_at);
+            let mut cursor = CursorDeque::new(vd);
+            let mut out = String::from("keep");
+            assert_eq!(
+                cursor.read_to_string(&mut out).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(out, "keep");
+        }
     }
 }
