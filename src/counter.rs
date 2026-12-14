@@ -23,7 +23,7 @@
 //! Byte-counting I/O adapters for read, write, and splittable bidirectional
 //! streams.
 
-use core::mem;
+use core::{any, mem};
 use std::io;
 #[cfg(any(unix, target_os = "wasi"))]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -131,11 +131,7 @@ impl SplitIo for NullIo {
     }
 }
 
-fn counted_read<R: io::Read>(
-    count: &mut u64,
-    reader: &mut R,
-    buf: &mut [u8],
-) -> io::Result<usize> {
+fn counted_read<R: io::Read>(count: &mut u64, reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     if buf.is_empty() {
         let read = reader.read(buf)?;
         if read != 0 {
@@ -148,10 +144,7 @@ fn counted_read<R: io::Read>(
     }
     let remaining = u64::MAX - *count;
     if remaining == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "read byte counter overflow",
-        ));
+        return Err(io::ErrorKind::OutOfMemory.into());
     }
     let allowed = match usize::try_from(remaining) {
         Ok(rem) => buf.len().min(rem),
@@ -168,18 +161,24 @@ fn counted_read<R: io::Read>(
     Ok(read)
 }
 
-fn vectored_first_and_total(
-    lens: impl IntoIterator<Item = usize>,
-) -> Option<(usize, Option<usize>)> {
-    let mut first_idx = None;
-    let mut total: Option<usize> = Some(0);
-    for (idx, len) in lens.into_iter().enumerate() {
-        if len > 0 {
-            first_idx.get_or_insert(idx);
-            total = total.and_then(|acc| acc.checked_add(len));
-        }
-    }
-    first_idx.map(|idx| (idx, total))
+// Bound the work per call when a scalar fallback consumes just one slice.
+// Skip leading empty descriptors first so a batch never signals a false EOF.
+const VECTORED_BATCH_SIZE: usize = 64;
+
+fn vectored_batch<T>(
+    bufs: &[T],
+    len: impl Fn(&T) -> usize,
+) -> (core::ops::Range<usize>, Option<usize>) {
+    let start = bufs
+        .iter()
+        .position(|buf| len(buf) != 0)
+        .unwrap_or(bufs.len());
+    let end = start + (bufs.len() - start).min(VECTORED_BATCH_SIZE);
+    let total = bufs[start..end]
+        .iter()
+        .map(len)
+        .try_fold(0, usize::checked_add);
+    (start..end, total)
 }
 
 fn counted_read_vectored<R: io::Read>(
@@ -187,25 +186,10 @@ fn counted_read_vectored<R: io::Read>(
     reader: &mut R,
     bufs: &mut [io::IoSliceMut<'_>],
 ) -> io::Result<usize> {
-    let Some((first_idx, total)) = vectored_first_and_total(bufs.iter().map(|s| s.len())) else {
-        let read = reader.read_vectored(bufs)?;
-        if read != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inner reader reported non-zero bytes read into empty vectored buffers",
-            ));
-        }
-        return Ok(0);
-    };
-    let remaining = u64::MAX - *count;
-    if remaining == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "read byte counter overflow",
-        ));
-    }
+    let (batch, total) = vectored_batch(bufs, |s| s.len());
+    let bufs = &mut bufs[batch];
     if let Some(total) = total
-        && (total as u64) <= remaining
+        && (total as u64) <= u64::MAX - *count
     {
         let read = reader.read_vectored(bufs)?;
         if read > total {
@@ -217,16 +201,14 @@ fn counted_read_vectored<R: io::Read>(
         *count += read as u64;
         return Ok(read);
     }
-    counted_read(count, reader, &mut bufs[first_idx])
+    // Only a nonempty batch can exceed either limit.
+    counted_read(count, reader, &mut bufs[0])
 }
 
 fn counted_fill_buf<R: io::BufRead>(count: u64, reader: &mut R) -> io::Result<&[u8]> {
     let remaining = u64::MAX - count;
     if remaining == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "read byte counter overflow",
-        ));
+        return Err(io::ErrorKind::OutOfMemory.into());
     }
     let buf = reader.fill_buf()?;
     let allowed = match usize::try_from(remaining) {
@@ -247,11 +229,7 @@ fn counted_consume<R: io::BufRead>(count: &mut u64, reader: &mut R, amt: usize) 
     reader.consume(amt);
 }
 
-fn counted_write<W: io::Write>(
-    count: &mut u64,
-    writer: &mut W,
-    buf: &[u8],
-) -> io::Result<usize> {
+fn counted_write<W: io::Write>(count: &mut u64, writer: &mut W, buf: &[u8]) -> io::Result<usize> {
     if buf.is_empty() {
         let written = writer.write(buf)?;
         if written != 0 {
@@ -264,10 +242,7 @@ fn counted_write<W: io::Write>(
     }
     let remaining = u64::MAX - *count;
     if remaining == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "write byte counter overflow",
-        ));
+        return Err(io::ErrorKind::OutOfMemory.into());
     }
     let allowed = match usize::try_from(remaining) {
         Ok(rem) => buf.len().min(rem),
@@ -289,25 +264,10 @@ fn counted_write_vectored<W: io::Write>(
     writer: &mut W,
     bufs: &[io::IoSlice<'_>],
 ) -> io::Result<usize> {
-    let Some((first_idx, total)) = vectored_first_and_total(bufs.iter().map(|s| s.len())) else {
-        let written = writer.write_vectored(bufs)?;
-        if written != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inner writer reported non-zero bytes written from empty vectored buffers",
-            ));
-        }
-        return Ok(0);
-    };
-    let remaining = u64::MAX - *count;
-    if remaining == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "write byte counter overflow",
-        ));
-    }
+    let (batch, total) = vectored_batch(bufs, |s| s.len());
+    let bufs = &bufs[batch];
     if let Some(total) = total
-        && (total as u64) <= remaining
+        && (total as u64) <= u64::MAX - *count
     {
         let written = writer.write_vectored(bufs)?;
         if written > total {
@@ -319,7 +279,40 @@ fn counted_write_vectored<W: io::Write>(
         *count += written as u64;
         return Ok(written);
     }
-    counted_write(count, writer, &bufs[first_idx])
+    // Only a nonempty batch can exceed either limit.
+    counted_write(count, writer, &bufs[0])
+}
+
+// Use the standard bulk-read loops over our checked scalar reads. Delegating
+// directly to the inner reader would lose partial counts on error and could
+// consume bytes beyond the counter's remaining range.
+struct BulkRead<'a, R> {
+    count: &'a mut u64,
+    reader: &'a mut R,
+}
+
+// Generic constructors accept non-'static readers, so they cannot use Any.
+// Also reject a directly wrapped Repeat as a best-effort precaution. Type
+// names are diagnostic and can collide. This check can only deny a bulk
+// read, never grant access, downcast, or replace the explicit infinite flag.
+fn looks_like_repeat<R>() -> bool {
+    any::type_name::<R>() == any::type_name::<io::Repeat>()
+        || any::type_name::<R>() == any::type_name::<&mut io::Repeat>()
+}
+
+impl<'a, R> BulkRead<'a, R> {
+    fn new(count: &'a mut u64, reader: &'a mut R, infinite: bool) -> io::Result<Self> {
+        if infinite || looks_like_repeat::<R>() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Ok(Self { count, reader })
+    }
+}
+
+impl<R: io::Read> io::Read for BulkRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        counted_read(self.count, self.reader, buf)
+    }
 }
 
 /// Counts the exact number of bytes read through [`io::Read`] and
@@ -330,10 +323,18 @@ fn counted_write_vectored<W: io::Write>(
 /// the counter unchanged, and arithmetic overflow of [`u64`] is reported as
 /// [`io::ErrorKind::OutOfMemory`] rather than panicking or wrapping.
 ///
+/// [`Self::repeat`] and [`Self::zeros`] reject unbounded bulk reads. Generic
+/// constructors also check for a directly wrapped [`io::Repeat`] by diagnostic
+/// type name as a best effort. Names can collide and a reader behind another
+/// adapter may still be infinite. Use [`io::Read::take`] to limit bulk reads
+/// from arbitrary streams. Vectored
+/// reads process up to 64 slices per call after skipping leading empty slices.
+///
 /// # Examples
 ///
 /// ```
 /// use std::io::{Cursor, Read};
+///
 /// use amplify_io::ReadCounter;
 ///
 /// let mut counter = ReadCounter::with(Cursor::new(b"amplify"));
@@ -350,16 +351,14 @@ fn counted_write_vectored<W: io::Write>(
 pub struct ReadCounter<R = NullIo> {
     count: u64,
     reader: R,
+    infinite: bool,
 }
 
 impl ReadCounter<NullIo> {
     /// Creates an empty [`ReadCounter`] backed by [`NullIo`].
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            count: 0,
-            reader: NullIo,
-        }
+        Self::with(NullIo)
     }
 }
 
@@ -372,30 +371,67 @@ impl Default for ReadCounter<NullIo> {
 
 impl ReadCounter<io::Repeat> {
     /// Creates a [`ReadCounter`] over an infinite stream of zero bytes
-    /// (`io::repeat(0)`).
+    /// with the same bulk-read protection as [`Self::repeat`].
     #[inline]
     pub fn zeros() -> Self {
         Self::repeat(0)
     }
 
     /// Creates a [`ReadCounter`] over an infinite stream repeating `byte`.
+    ///
+    /// Like [`io::Repeat`], it rejects `read_to_end` and `read_to_string` with
+    /// [`io::ErrorKind::OutOfMemory`] before reading. To read a finite prefix,
+    /// wrap the counter with [`io::Read::take`].
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// use amplify_io::ReadCounter;
+    ///
+    /// let mut reader = ReadCounter::repeat(b'x');
+    /// let mut text = String::new();
+    /// reader.by_ref().take(3).read_to_string(&mut text).unwrap();
+    /// assert_eq!(text, "xxx");
+    /// assert_eq!(reader.count(), 3);
+    /// ```
     #[inline]
     pub fn repeat(byte: u8) -> Self {
-        Self::with(io::repeat(byte))
+        Self::repeat_with_count(byte, 0)
+    }
+
+    /// Creates a repeating reader with an initial count and the same
+    /// bulk-read protection as [`Self::repeat`].
+    #[inline]
+    pub fn repeat_with_count(byte: u8, count: u64) -> Self {
+        Self {
+            count,
+            reader: io::repeat(byte),
+            infinite: true,
+        }
     }
 }
 
 impl<R> ReadCounter<R> {
     /// Wraps `reader` with the byte counter initialized to `0`.
+    ///
+    /// Bulk reads use counted scalar reads. For [`io::Repeat`], prefer
+    /// [`ReadCounter::repeat`] so unbounded bulk reads fail immediately.
     #[inline]
     pub const fn with(reader: R) -> Self {
-        Self { count: 0, reader }
+        Self::with_count(reader, 0)
     }
 
     /// Wraps `reader` with the byte counter initialized to `count`.
+    ///
+    /// For [`io::Repeat`], use [`ReadCounter::repeat_with_count`] to retain
+    /// protection against unbounded bulk reads.
     #[inline]
     pub const fn with_count(reader: R, count: u64) -> Self {
-        Self { count, reader }
+        Self {
+            count,
+            reader,
+            infinite: false,
+        }
     }
 
     /// Returns the number of bytes read through this counter so far.
@@ -417,6 +453,8 @@ impl<R> ReadCounter<R> {
     }
 
     /// Returns a shared reference to the underlying reader.
+    ///
+    /// Reads through a shared handle such as `&File` bypass this counter.
     #[inline]
     pub const fn as_reader(&self) -> &R {
         &self.reader
@@ -466,6 +504,14 @@ impl<R: io::Read> io::Read for ReadCounter<R> {
     #[inline]
     fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
         counted_read_vectored(&mut self.count, &mut self.reader, bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        BulkRead::new(&mut self.count, &mut self.reader, self.infinite)?.read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        BulkRead::new(&mut self.count, &mut self.reader, self.infinite)?.read_to_string(buf)
     }
 }
 
@@ -523,10 +569,14 @@ impl<R: AsRawSocket> AsRawSocket for ReadCounter<R> {
 /// is reported as [`io::ErrorKind::OutOfMemory`] rather than panicking or
 /// wrapping.
 ///
+/// Vectored writes process up to 64 slices per call after skipping leading
+/// empty slices. Retry with the unwritten suffix after a short write.
+///
 /// # Examples
 ///
 /// ```
 /// use std::io::Write;
+///
 /// use amplify_io::WriteCounter;
 ///
 /// // Standalone sizing sink:
@@ -596,6 +646,8 @@ impl<W> WriteCounter<W> {
     }
 
     /// Returns a shared reference to the underlying writer.
+    ///
+    /// Writes through a shared handle such as `&File` bypass this counter.
     #[inline]
     pub const fn as_writer(&self) -> &W {
         &self.writer
@@ -688,6 +740,10 @@ impl<W: AsRawSocket> AsRawSocket for WriteCounter<W> {
 /// Combined bidirectional byte counter tracking both read and write byte totals
 /// across a stream `S`.
 ///
+/// Only transfers through the adapter are counted. Shared references,
+/// [`AsRef`] and descriptor or socket access can all permit uncounted I/O.
+/// Keep aliases private when enforcing a byte limit.
+///
 /// Arithmetic overflow of either [`u64`] counter is reported as
 /// [`io::ErrorKind::OutOfMemory`] rather than panicking or wrapping.
 ///
@@ -701,6 +757,7 @@ impl<W: AsRawSocket> AsRawSocket for WriteCounter<W> {
 ///
 /// ```
 /// use std::io::{Read, Write};
+///
 /// use amplify_io::{IoCounter, IoPair, SplitIo};
 ///
 /// let (pipe_r, pipe_w) = std::io::pipe().unwrap();
@@ -723,17 +780,14 @@ pub struct IoCounter<S = NullIo> {
     read_count: u64,
     write_count: u64,
     stream: S,
+    infinite: bool,
 }
 
 impl IoCounter<NullIo> {
     /// Creates a bidirectional byte counter backed by [`NullIo`].
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            read_count: 0,
-            write_count: 0,
-            stream: NullIo,
-        }
+        Self::with(NullIo)
     }
 }
 
@@ -755,19 +809,30 @@ impl<R, W> IoCounter<IoPair<R, W>> {
     /// [`IoCounter`] over [`IoPair`], preserving both counts.
     #[inline]
     pub fn from_counters(reader: ReadCounter<R>, writer: WriteCounter<W>) -> Self {
+        let infinite = reader.infinite || looks_like_repeat::<R>();
         let (read_count, reader) = reader.into_parts();
         let (write_count, writer) = writer.into_parts();
-        Self::with_counts(IoPair::new(reader, writer), read_count, write_count)
+        Self {
+            stream: IoPair::new(reader, writer),
+            read_count,
+            write_count,
+            infinite,
+        }
     }
 
     /// Separates this [`IoCounter`] into its constituent [`ReadCounter`] and
     /// [`WriteCounter`] halves.
     #[inline]
     pub fn into_counters(self) -> (ReadCounter<R>, WriteCounter<W>) {
+        let infinite = self.infinite;
         let (read_count, write_count, pair) = self.into_parts();
         let (reader, writer) = pair.into_parts();
         (
-            ReadCounter::with_count(reader, read_count),
+            ReadCounter {
+                reader,
+                count: read_count,
+                infinite,
+            },
             WriteCounter::with_count(writer, write_count),
         )
     }
@@ -777,11 +842,7 @@ impl<S> IoCounter<S> {
     /// Wraps `stream` with both read and write counters initialized to `0`.
     #[inline]
     pub const fn with(stream: S) -> Self {
-        Self {
-            read_count: 0,
-            write_count: 0,
-            stream,
-        }
+        Self::with_counts(stream, 0, 0)
     }
 
     /// Wraps `stream` with explicit initial `read_count` and `write_count`.
@@ -791,6 +852,7 @@ impl<S> IoCounter<S> {
             read_count,
             write_count,
             stream,
+            infinite: false,
         }
     }
 
@@ -841,6 +903,8 @@ impl<S> IoCounter<S> {
     }
 
     /// Returns a shared reference to the underlying stream.
+    ///
+    /// I/O through a shared handle such as `&TcpStream` bypasses both counters.
     #[inline]
     pub const fn as_stream(&self) -> &S {
         &self.stream
@@ -899,6 +963,14 @@ impl<S: io::Read> io::Read for IoCounter<S> {
     fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
         counted_read_vectored(&mut self.read_count, &mut self.stream, bufs)
     }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        BulkRead::new(&mut self.read_count, &mut self.stream, self.infinite)?.read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        BulkRead::new(&mut self.read_count, &mut self.stream, self.infinite)?.read_to_string(buf)
+    }
 }
 
 impl<S: io::BufRead> io::BufRead for IoCounter<S> {
@@ -937,13 +1009,23 @@ impl<S: SplitIo> SplitIo for IoCounter<S> {
     fn split(self) -> Result<(Self::Reader, Self::Writer), SplitIoError<Self>> {
         let read_count = self.read_count;
         let write_count = self.write_count;
+        let infinite = self.infinite;
         match self.stream.split() {
             Ok((reader, writer)) => Ok((
-                ReadCounter::with_count(reader, read_count),
+                ReadCounter {
+                    reader,
+                    count: read_count,
+                    infinite,
+                },
                 WriteCounter::with_count(writer, write_count),
             )),
             Err(SplitIoError { original, error }) => Err(SplitIoError {
-                original: Self::with_counts(original, read_count, write_count),
+                original: Self {
+                    stream: original,
+                    read_count,
+                    write_count,
+                    infinite,
+                },
                 error,
             }),
         }
@@ -953,15 +1035,25 @@ impl<S: SplitIo> SplitIo for IoCounter<S> {
         reader: Self::Reader,
         writer: Self::Writer,
     ) -> Result<Self, JoinIoError<Self::Reader, Self::Writer>> {
+        let infinite = reader.infinite || looks_like_repeat::<S::Reader>();
         let (read_count, inner_reader) = reader.into_parts();
         let (write_count, inner_writer) = writer.into_parts();
         match S::try_join(inner_reader, inner_writer) {
-            Ok(stream) => Ok(Self::with_counts(stream, read_count, write_count)),
+            Ok(stream) => Ok(Self {
+                stream,
+                read_count,
+                write_count,
+                infinite,
+            }),
             Err(JoinIoError {
                 reader: inner_reader,
                 writer: inner_writer,
             }) => Err(JoinIoError {
-                reader: ReadCounter::with_count(inner_reader, read_count),
+                reader: ReadCounter {
+                    reader: inner_reader,
+                    count: read_count,
+                    infinite,
+                },
                 writer: WriteCounter::with_count(inner_writer, write_count),
             }),
         }
@@ -1164,6 +1256,80 @@ mod tests {
     }
 
     #[test]
+    fn repeat_bulk_reads_fail_before_consuming_or_allocating() {
+        fn rejects_bulk_reads(reader: &mut dyn Read) {
+            let mut bytes = b"keep".to_vec();
+            let mut text = String::from("keep");
+            let capacities = (bytes.capacity(), text.capacity());
+            assert_eq!(
+                reader.read_to_end(&mut bytes).unwrap_err().kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                reader.read_to_string(&mut text).unwrap_err().kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(bytes, b"keep");
+            assert_eq!(text, "keep");
+            assert_eq!((bytes.capacity(), text.capacity()), capacities);
+        }
+
+        for mut reader in [
+            ReadCounter::zeros(),
+            ReadCounter::repeat(b'x'),
+            ReadCounter::repeat_with_count(b'x', u64::MAX - 64),
+            ReadCounter::with(io::repeat(b'x')),
+            ReadCounter::with_count(io::repeat(b'x'), u64::MAX - 64),
+        ] {
+            // Keep this test bounded even if the bulk-read guard regresses.
+            let start = u64::MAX - 64;
+            reader.count = start;
+            rejects_bulk_reads(&mut reader);
+            assert_eq!(reader.count(), start);
+            let mut pair = IoCounter::from_counters(reader, WriteCounter::new());
+            rejects_bulk_reads(&mut pair);
+            let (mut reader, writer) = pair.split().unwrap();
+            rejects_bulk_reads(&mut reader);
+            let rejoined = IoCounter::<IoPair<_, _>>::join(reader, writer);
+            let (mut reader, _) = rejoined.into_counters();
+            rejects_bulk_reads(&mut reader);
+            assert_eq!(reader.reset(), start);
+            let mut prefix = String::new();
+            reader.by_ref().take(4).read_to_string(&mut prefix).unwrap();
+            assert!(prefix == "xxxx" || prefix == "\0\0\0\0");
+            assert_eq!(reader.count(), 4);
+        }
+        let mut inner = io::repeat(b'x');
+        let mut borrowed = ReadCounter::with_count(&mut inner, u64::MAX - 64);
+        rejects_bulk_reads(&mut borrowed);
+        assert_eq!(borrowed.count(), u64::MAX - 64);
+    }
+
+    #[test]
+    fn bulk_reads_preserve_partial_counts_and_borrowed_readers() {
+        let input = b"abcdef".to_vec();
+        let mut slice = input.as_slice();
+        let mut reader = ReadCounter::with_count(&mut slice, u64::MAX - 3);
+        let mut bytes = b"pre".to_vec();
+        assert_eq!(
+            reader.read_to_end(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(reader.count(), u64::MAX);
+        assert_eq!(bytes, b"preabc");
+        assert_eq!(slice, b"def");
+
+        let mut reader = IoCounter::from_pair(&b"a\xff"[..], NullIo);
+        let mut text = String::from("keep");
+        assert_eq!(
+            reader.read_to_string(&mut text).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.counts(), (2, 0));
+        assert_eq!(text, "keep");
+    }
+
+    #[test]
     fn vectored_and_overflow_checks_on_counters() {
         let mut r = ReadCounter::with_count(Cursor::new(b"abcd"), u64::MAX - 2);
         let mut a = [0u8; 2];
@@ -1200,13 +1366,56 @@ mod tests {
         assert_eq!(big_w.count(), above_4gib + 5);
 
         // Checked vectored slice sum does not saturate to usize::MAX.
-        assert_eq!(vectored_first_and_total([]), None);
-        assert_eq!(vectored_first_and_total([0, 0]), None);
-        assert_eq!(vectored_first_and_total([0, 3, 4]), Some((1, Some(7))));
+        assert_eq!(vectored_batch(&[], |&n| n), (0..0, Some(0)));
+        assert_eq!(vectored_batch(&[0, 0], |&n| n), (2..2, Some(0)));
+        assert_eq!(vectored_batch(&[0, 3, 4], |&n| n), (1..3, Some(7)));
+        assert_eq!(vectored_batch(&[0, usize::MAX, 1], |&n| n), (1..3, None));
+    }
+
+    #[test]
+    fn vectored_counters_limit_scans_and_validate_only_the_forwarded_batch() {
+        const N: usize = VECTORED_BATCH_SIZE;
+        let mut lengths = [1; N + 1];
+        lengths[N] = 0;
         assert_eq!(
-            vectored_first_and_total([0, usize::MAX, 1]),
-            Some((1, None))
+            vectored_batch(&lengths, |&n| {
+                assert_ne!(n, 0, "scanned beyond the first batch");
+                n
+            }),
+            (0..N, Some(N))
         );
+
+        let mut counter = IoCounter::with(FaultyIo::new(&[]));
+        let mut src = vec![IoSlice::new(&[]); N + 1];
+        src.extend([IoSlice::new(b"x"); N]);
+        src.push(IoSlice::new(b"y"));
+        counter.as_stream_mut().report_write = Some(N + 1);
+        assert_eq!(
+            counter.write_vectored(&src).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut pending = src.as_mut_slice();
+        let written = counter.write_vectored(pending).unwrap();
+        assert_eq!(written, N);
+        IoSlice::advance_slices(&mut pending, written);
+        assert_eq!(counter.write_vectored(pending).unwrap(), 1);
+
+        let mut output = [0; N + 1];
+        let mut dst: Vec<_> = (0..=N).map(|_| IoSliceMut::new(&mut [])).collect();
+        dst.extend(output.chunks_mut(1).map(IoSliceMut::new));
+        counter.as_stream_mut().report_read = Some(N + 1);
+        assert_eq!(
+            counter.read_vectored(&mut dst).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut pending = dst.as_mut_slice();
+        let read = counter.read_vectored(pending).unwrap();
+        assert_eq!(read, N);
+        IoSliceMut::advance_slices(&mut pending, read);
+        assert_eq!(counter.read_vectored(pending).unwrap(), 1);
+        assert_eq!(&output[..N], &[b'x'; N]);
+        assert_eq!(output[N], b'y');
+        assert_eq!(counter.counts(), ((N + 1) as u64, (N + 1) as u64));
     }
 
     #[test]
@@ -1668,7 +1877,9 @@ mod tests {
             assert_eq!(rc_fd.as_raw_fd(), rc_fd.as_fd().as_raw_fd());
             assert!(wc_fd.as_fd().as_raw_fd() >= 0);
             assert_eq!(wc_fd.as_raw_fd(), wc_fd.as_fd().as_raw_fd());
-
+        }
+        #[cfg(unix)]
+        {
             let (u1, _u2) = std::os::unix::net::UnixStream::pair().unwrap();
             let ic_fd = IoCounter::with(u1);
             assert!(ic_fd.as_fd().as_raw_fd() >= 0);

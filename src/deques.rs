@@ -20,13 +20,13 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-use core::cell::{Ref, RefMut};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
+use core::cell::{Ref, RefMut};
 #[cfg(feature = "std")]
 use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 

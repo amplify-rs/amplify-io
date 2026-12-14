@@ -105,42 +105,47 @@ fn is_plain_kind(err: &io::Error, kind: io::ErrorKind) -> bool {
     write!(disp_matcher, "{err}").is_ok() && disp_matcher.pos == expected_disp.len
 }
 
-fn format_with_stack<const N: usize, R>(
-    args: fmt::Arguments<'_>,
-    f: impl FnOnce(&str) -> R,
-) -> R {
-    let mut stack = StackBuf::<N>::new();
-    if stack.write_fmt(args).is_ok() {
-        let s = core::str::from_utf8(stack.as_bytes())
-            .expect("StackBuf only stores valid UTF-8 chunks");
-        f(s)
-    } else {
-        let owned = fmt::format(args);
-        f(&owned)
+struct CustomError {
+    error: io::Error,
+    key: (Box<str>, Option<Box<str>>),
+}
+
+impl CustomError {
+    fn new(error: io::Error) -> Self {
+        // Formatting can depend on mutable state. Capture both fields before
+        // the error can enter a collection, and share them with every clone.
+        let display = error.to_string().into_boxed_str();
+        let debug = error
+            .get_ref()
+            .map(|inner| format!("{inner:?}").into_boxed_str());
+        Self {
+            error,
+            key: (display, debug),
+        }
     }
 }
 
-struct SharedIoError(Arc<io::Error>);
+struct SharedIoError(Arc<CustomError>);
 
 impl Display for SharedIoError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        Display::fmt(&self.0, f)
+        Display::fmt(&self.0.error, f)
     }
 }
 
 impl Debug for SharedIoError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if let Some(inner) = self.0.get_ref() {
+        if let Some(inner) = self.0.error.get_ref() {
             Debug::fmt(inner, f)
         } else {
-            Debug::fmt(&self.0, f)
+            Debug::fmt(&self.0.error, f)
         }
     }
 }
 
 impl StdError for SharedIoError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.0.source()
+        self.0.error.source()
     }
 }
 
@@ -148,7 +153,7 @@ impl StdError for SharedIoError {
 enum IoErrorRepr {
     Kind(io::ErrorKind),
     Os(i32),
-    Custom(Arc<io::Error>),
+    Custom(Arc<CustomError>),
 }
 
 /// Cloneable, comparable, hashable I/O error wrapper preserving
@@ -158,9 +163,16 @@ enum IoErrorRepr {
 /// heap allocation, while custom [`io::Error`] payloads are shared via [`Arc`]
 /// so [`Clone`] is O(1) and lossless.
 ///
+/// Converting a custom error captures its [`Display`] text and the [`Debug`]
+/// text of its inner payload, if present. Equality, ordering, and hashing use
+/// this immutable snapshot, shared across clones. The snapshot costs space
+/// proportional to the rendered text. Formatting the wrapper itself still
+/// delegates to the live error, whose output may change over time.
+///
 /// # Example
 /// ```
 /// use std::io;
+///
 /// use amplify_io::IoError;
 ///
 /// let err = IoError::from(io::Error::new(io::ErrorKind::InvalidInput, "bad input"));
@@ -177,7 +189,7 @@ impl IoError {
         match &self.0 {
             IoErrorRepr::Kind(kind) => *kind,
             IoErrorRepr::Os(code) => io::Error::from_raw_os_error(*code).kind(),
-            IoErrorRepr::Custom(err) => err.kind(),
+            IoErrorRepr::Custom(err) => err.error.kind(),
         }
     }
 
@@ -194,7 +206,7 @@ impl IoError {
     #[inline]
     pub fn get_ref(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
         match &self.0 {
-            IoErrorRepr::Custom(err) => err.get_ref(),
+            IoErrorRepr::Custom(err) => err.error.get_ref(),
             IoErrorRepr::Kind(_) | IoErrorRepr::Os(_) => None,
         }
     }
@@ -233,22 +245,7 @@ impl Ord for IoError {
                 if Arc::ptr_eq(a, b) {
                     return Ordering::Equal;
                 }
-                let disp_ord = format_with_stack::<256, _>(format_args!("{a}"), |sa| {
-                    format_with_stack::<256, _>(format_args!("{b}"), |sb| sa.cmp(sb))
-                });
-                if disp_ord != Ordering::Equal {
-                    return disp_ord;
-                }
-                match (a.get_ref(), b.get_ref()) {
-                    (None, None) => Ordering::Equal,
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (Some(ia), Some(ib)) => {
-                        format_with_stack::<256, _>(format_args!("{ia:?}"), |sa| {
-                            format_with_stack::<256, _>(format_args!("{ib:?}"), |sb| sa.cmp(sb))
-                        })
-                    }
-                }
+                a.key.cmp(&b.key)
             }
         }
     }
@@ -265,14 +262,7 @@ impl Hash for IoError {
             }
             IoErrorRepr::Custom(err) => {
                 2u8.hash(state);
-                format_with_stack::<256, _>(format_args!("{err}"), |s| s.hash(state));
-                match err.get_ref() {
-                    None => false.hash(state),
-                    Some(inner) => {
-                        true.hash(state);
-                        format_with_stack::<256, _>(format_args!("{inner:?}"), |s| s.hash(state));
-                    }
-                }
+                err.key.hash(state);
             }
         }
     }
@@ -283,7 +273,7 @@ impl Display for IoError {
         match &self.0 {
             IoErrorRepr::Kind(kind) => Display::fmt(&io::Error::from(*kind), f),
             IoErrorRepr::Os(code) => Display::fmt(&io::Error::from_raw_os_error(*code), f),
-            IoErrorRepr::Custom(err) => Display::fmt(err, f),
+            IoErrorRepr::Custom(err) => Display::fmt(&err.error, f),
         }
     }
 }
@@ -293,7 +283,7 @@ impl Debug for IoError {
         match &self.0 {
             IoErrorRepr::Kind(kind) => Debug::fmt(&io::Error::from(*kind), f),
             IoErrorRepr::Os(code) => Debug::fmt(&io::Error::from_raw_os_error(*code), f),
-            IoErrorRepr::Custom(err) => Debug::fmt(err, f),
+            IoErrorRepr::Custom(err) => Debug::fmt(&err.error, f),
         }
     }
 }
@@ -301,7 +291,7 @@ impl Debug for IoError {
 impl StdError for IoError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match &self.0 {
-            IoErrorRepr::Custom(err) => err.source(),
+            IoErrorRepr::Custom(err) => err.error.source(),
             IoErrorRepr::Kind(_) | IoErrorRepr::Os(_) => None,
         }
     }
@@ -315,17 +305,14 @@ impl From<io::Error> for IoError {
         let kind = err.kind();
         if let Some(inner) = err.get_ref() {
             if let Some(shared) = inner.downcast_ref::<SharedIoError>()
-                && shared.0.kind() == kind
+                && shared.0.error.kind() == kind
             {
                 return Self(IoErrorRepr::Custom(Arc::clone(&shared.0)));
             }
-            return Self(IoErrorRepr::Custom(Arc::new(err)));
+        } else if is_plain_kind(&err, kind) {
+            return Self(IoErrorRepr::Kind(kind));
         }
-        if is_plain_kind(&err, kind) {
-            Self(IoErrorRepr::Kind(kind))
-        } else {
-            Self(IoErrorRepr::Custom(Arc::new(err)))
-        }
+        Self(IoErrorRepr::Custom(Arc::new(CustomError::new(err))))
     }
 }
 
@@ -342,8 +329,8 @@ impl From<IoError> for io::Error {
             IoErrorRepr::Kind(kind) => io::Error::from(kind),
             IoErrorRepr::Os(code) => io::Error::from_raw_os_error(code),
             IoErrorRepr::Custom(arc) => match Arc::try_unwrap(arc) {
-                Ok(inner) => inner,
-                Err(shared) => io::Error::new(shared.kind(), SharedIoError(shared)),
+                Ok(inner) => inner.error,
+                Err(shared) => io::Error::new(shared.error.kind(), SharedIoError(shared)),
             },
         }
     }
@@ -351,9 +338,89 @@ impl From<IoError> for io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
+    use std::hash::DefaultHasher;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use super::*;
+
+    fn hash_of(error: &IoError) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        error.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn custom_keys_remain_stable_when_debug_or_display_changes() {
+        #[derive(Debug)]
+        struct Progress {
+            count: AtomicUsize,
+            state: Mutex<()>,
+        }
+
+        impl Display for Progress {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                Display::fmt(&self.count.load(AtomicOrdering::Relaxed), f)
+            }
+        }
+        impl StdError for Progress {}
+
+        let make_error = |count| {
+            IoError::from(io::Error::other(Progress {
+                count: AtomicUsize::new(count),
+                state: Mutex::new(()),
+            }))
+        };
+        let error = make_error(1);
+        let same = make_error(1);
+        let later = make_error(2);
+        let hash = hash_of(&error);
+        let hashed = HashSet::from([error.clone()]);
+        let sorted = BTreeSet::from([error.clone(), later.clone()]);
+        let progress = error.get_ref().unwrap().downcast_ref::<Progress>().unwrap();
+
+        // Even just locking the mutex changes its derived Debug output.
+        let _guard = progress.state.lock().unwrap();
+        assert_eq!(error, same);
+        assert_eq!(hash_of(&error), hash);
+        progress.count.store(3, AtomicOrdering::Relaxed);
+        assert_eq!(error.to_string(), "3");
+        assert!(error < later);
+        assert!(hashed.contains(&error));
+        assert!(sorted.contains(&same));
+        let recovered = IoError::from(io::Error::from(error.clone()));
+        assert_eq!(recovered, same);
+        assert_eq!(hash_of(&recovered), hash);
+    }
+
+    #[test]
+    fn long_custom_keys_are_rendered_once_across_clones() {
+        struct LongMessage(Arc<AtomicUsize>);
+
+        impl Display for LongMessage {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+                write!(f, "{:0400}", 1)
+            }
+        }
+        impl Debug for LongMessage {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                Display::fmt(self, f)
+            }
+        }
+        impl StdError for LongMessage {}
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let error = IoError::from(io::Error::other(LongMessage(Arc::clone(&calls))));
+        let other = IoError::from(io::Error::other(LongMessage(Arc::default())));
+        let clone = error.clone();
+        for key in [&error, &clone] {
+            assert_eq!(hash_of(key), hash_of(&other));
+            assert_eq!(*key, other);
+        }
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+    }
 
     #[test]
     fn io_error_traits_formatting_and_conversions() {
@@ -399,7 +466,6 @@ mod tests {
 
     #[test]
     fn io_error_compact_layout_kind_os_source_and_composite_hash() {
-        use std::collections::hash_map::DefaultHasher;
         use std::io::Read as _;
 
         assert!(size_of::<IoError>() <= 16);
@@ -423,11 +489,6 @@ mod tests {
             assert_eq!(format!("{a}"), format!("{b}"));
             assert_eq!(format!("{a:?}"), format!("{b:?}"));
 
-            let hash_of = |v: &IoError| {
-                let mut h = DefaultHasher::new();
-                v.hash(&mut h);
-                h.finish()
-            };
             assert_eq!(hash_of(&a), hash_of(&b));
 
             let round_tripped = IoError::from(io::Error::from(a.clone()));
@@ -443,7 +504,8 @@ mod tests {
         assert_eq!(back_os.raw_os_error(), Some(2));
         assert_eq!(IoError::from(back_os), os_err);
 
-        // Custom error with source() chain and lossless round-trip without double-wrapping.
+        // Custom error with source() chain and lossless round-trip without
+        // double-wrapping.
         #[derive(Debug)]
         struct LeafErr(#[allow(dead_code)] u8);
         impl Display for LeafErr {
@@ -477,7 +539,10 @@ mod tests {
         assert_ne!(chain, chain2);
         assert!(chain < chain2);
         assert!(chain.get_ref().is_some());
-        assert_eq!(chain.source().map(ToString::to_string).as_deref(), Some("leaf"));
+        assert_eq!(
+            chain.source().map(ToString::to_string).as_deref(),
+            Some("leaf")
+        );
 
         let shared_clone = chain.clone();
         let back_shared: io::Error = shared_clone.into();
@@ -494,7 +559,9 @@ mod tests {
         );
 
         // SimpleMessage errors (such as read_exact EOF) preserve their message.
-        let eof_err = io::Cursor::new(&[][..]).read_exact(&mut [0u8; 1]).unwrap_err();
+        let eof_err = io::Cursor::new(&[][..])
+            .read_exact(&mut [0u8; 1])
+            .unwrap_err();
         let eof_msg = eof_err.to_string();
         let wrapped_eof = IoError::from(eof_err);
         assert_eq!(wrapped_eof.kind(), io::ErrorKind::UnexpectedEof);
@@ -504,7 +571,7 @@ mod tests {
         assert_eq!(eof_rt, wrapped_eof);
         assert_eq!(eof_rt.to_string(), eof_msg);
 
-        // Long error message (> 256 bytes) exercises heap formatting fallback.
+        // Long keys retain the entire message, including differing suffixes.
         let long_a = IoError::from(io::Error::other("x".repeat(400) + "a"));
         let long_b = IoError::from(io::Error::other("x".repeat(400) + "b"));
         assert!(long_a < long_b);

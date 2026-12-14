@@ -882,13 +882,16 @@ mod test {
             // Drop server to signal EOF for read_to_end / read_to_string.
         });
 
-        assert_eq!(writer.write(b"he").unwrap(), 2);
-        assert_eq!(
-            writer
-                .write_vectored(&[IoSlice::new(b"llo "), IoSlice::new(b"world ")])
-                .unwrap(),
-            10
-        );
+        // TCP can transfer a short prefix even on loopback.
+        let n = writer.write(b"he").unwrap();
+        writer.write_all(&b"he"[n..]).unwrap();
+        let mut slices = [IoSlice::new(b"llo "), IoSlice::new(b"world ")];
+        let mut pending = &mut slices[..];
+        while !pending.is_empty() {
+            let n = writer.write_vectored(pending).unwrap();
+            assert!(n > 0);
+            IoSlice::advance_slices(&mut pending, n);
+        }
         write!(writer, "{}", 7).unwrap();
         writer.flush().unwrap();
 
@@ -897,10 +900,13 @@ mod test {
         assert_eq!(&one, b"a");
         let mut two = [0u8; 2];
         let mut rest_one = [0u8; 1];
-        let n = reader
-            .read_vectored(&mut [IoSliceMut::new(&mut two), IoSliceMut::new(&mut rest_one)])
-            .unwrap();
-        assert_eq!(n, 3);
+        let mut slices = [IoSliceMut::new(&mut two), IoSliceMut::new(&mut rest_one)];
+        let mut pending = &mut slices[..];
+        while !pending.is_empty() {
+            let n = reader.read_vectored(pending).unwrap();
+            assert!(n > 0);
+            IoSliceMut::advance_slices(&mut pending, n);
+        }
         assert_eq!(&two, b"bc");
         assert_eq!(&rest_one, b"d");
 

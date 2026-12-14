@@ -171,10 +171,7 @@ mod std_tests {
         let rc_cell = std::cell::RefCell::new(VecDeque::from([1u8, 2]));
         assert_eq!(AsDequeRef::as_deque_ref(&rc_cell.borrow_mut()).len(), 2);
         let rw_cell = std::sync::RwLock::new(VecDeque::from([1u8, 2, 3]));
-        assert_eq!(
-            AsDequeRef::as_deque_ref(&rw_cell.write().unwrap()).len(),
-            3
-        );
+        assert_eq!(AsDequeRef::as_deque_ref(&rw_cell.write().unwrap()).len(), 3);
 
         let (client, mut server) = connected_tcp_pair();
         let server_worker = thread::spawn(move || {

@@ -23,21 +23,29 @@
 //! Zero-dependency I/O adapters, byte counters, stream splitting, and
 //! deque-backed cursor helpers.
 //!
-//! With the `alloc` feature enabled, [`AsDequeRef`] and [`AsDequeMut`] provide
-//! generic access to [`alloc::collections::VecDeque`] buffers.
-//!
-//! With the default `std` feature enabled, the crate additionally provides:
-//!
-//! - [`IoError`]: cloneable, comparable, hashable wrapper around
-//!   [`std::io::Error`].
-//! - [`SplitIo`], [`SplitIoError`], [`JoinIoError`], [`StreamReader`],
-//!   [`StreamWriter`], and [`IoPair`]: splitting and rejoining bidirectional
-//!   streams and pairing independent reader/writer handles.
-//! - [`NullIo`], [`ReadCounter`], [`WriteCounter`], and [`IoCounter`]: no-op
-//!   and byte-counting I/O adapters.
-//! - [`CursorDeque`]: [`std::io::Cursor`]-like wrapper over any
-//!   [`AsDequeRef<u8>`] / [`AsDequeMut<u8>`] buffer.
+//! Enable `alloc` for deque access or `std` (the default) for the full API.
+//! With both features disabled this crate exports no items.
 
+#![cfg_attr(
+    feature = "alloc",
+    doc = "
+[`AsDequeRef`] and [`AsDequeMut`] provide shared and mutable access to
+[`alloc::collections::VecDeque`] buffers.
+"
+)]
+#![cfg_attr(
+    feature = "std",
+    doc = "
+- [`IoError`] wraps [`std::io::Error`] with cloning, comparison and hashing.
+- [`SplitIo`] splits streams into [`StreamReader`] and [`StreamWriter`] handles.
+  [`SplitIoError`] and [`JoinIoError`] preserve handles on failure. [`IoPair`]
+  combines independent handles.
+- [`ReadCounter`], [`WriteCounter`] and [`IoCounter`] count transfers through
+  the adapter. [`NullIo`] provides a no-op endpoint.
+- [`CursorDeque`] provides a seekable cursor over a deque. Use
+  [`CursorDeque::with_write_limit`] when input determines the write position.
+"
+)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -66,6 +74,6 @@ pub use counter::{IoCounter, NullIo, ReadCounter, WriteCounter};
 #[cfg(feature = "std")]
 pub use cursor_deque::CursorDeque;
 #[cfg(feature = "std")]
-pub use split::{IoPair, JoinIoError, SplitIo, SplitIoError, StreamReader, StreamWriter};
-#[cfg(feature = "std")]
 pub use error::IoError;
+#[cfg(feature = "std")]
+pub use split::{IoPair, JoinIoError, SplitIo, SplitIoError, StreamReader, StreamWriter};
