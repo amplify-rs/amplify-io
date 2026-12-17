@@ -1,6 +1,6 @@
 [package]
 name = "amplify_io"
-version = "0.1.0"
+version = "0.2.0"
 authors = [
     "Dr. Maxim Orlovsky <orlovsky@ubideco.org>",
 ]
