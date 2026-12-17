@@ -3,6 +3,10 @@ Change Log
 
 ## Unreleased
 
+- Added `no_std` I/O traits (`traits::{Read, BufRead, Write, Seek, SeekFrom,
+  Take}`), `ErrorKind`, `StaticIoError`, `Cursor`, `Repeat`, `repeat`, and
+  `StdIo`, and lifted `IoError`, `NullIo`, `ReadCounter`, `WriteCounter`,
+  `IoCounter`, `IoPair`, and `JoinIoError` to `core` (`CursorDeque` to `alloc`).
 - Added `CursorDeque::with_write_limit` to reject writes beyond a chosen
   end position before copying or allocating.
 - Removed allocations from reservation failure handling. Invalid UTF-8 now

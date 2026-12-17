@@ -23,25 +23,104 @@
 //! Byte-counting I/O adapters for read, write, and splittable bidirectional
 //! streams.
 
-use core::{any, mem};
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+#[cfg(any(feature = "alloc", feature = "std"))]
+use core::any;
+use core::mem;
+#[cfg(feature = "std")]
 use std::io;
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 use std::os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket, RawSocket};
 
-use crate::{IoPair, JoinIoError, SplitIo, SplitIoError};
+use crate::error::static_io_err;
+use crate::{ErrorKind, IoError, IoPair, IoResult, traits};
+#[cfg(feature = "std")]
+use crate::{JoinIoError, SplitIo, SplitIoError};
 
 /// Zero-sized no-op I/O endpoint yielding immediate EOF on reads (like
-/// [`io::Empty`]) and discarding all written bytes (like [`io::Sink`]).
+/// `std::io::Empty`) and discarding all written bytes (like `std::io::Sink`).
 ///
-/// Unlike [`io::Empty`] and [`io::Sink`], `NullIo` implements [`PartialEq`],
-/// [`Eq`], [`PartialOrd`], [`Ord`], [`Hash`], and [`SplitIo`], allowing it to
-/// serve as the zero-overhead default handle for [`ReadCounter`],
-/// [`WriteCounter`], and [`IoCounter`].
+/// Unlike `Empty` and `Sink`, `NullIo` is available in `core` and implements
+/// [`PartialEq`], [`Eq`], [`PartialOrd`], [`Ord`], [`Hash`], [`traits::Read`],
+/// [`traits::BufRead`], [`traits::Write`], [`traits::Seek`] (and `SplitIo`
+/// under `std`), allowing it to serve as the zero-overhead default handle for
+/// [`ReadCounter`], [`WriteCounter`], and [`IoCounter`].
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Default, Debug)]
 pub struct NullIo;
 
+impl traits::Read for NullIo {
+    #[inline]
+    fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
+        Ok(0)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn read_to_end(&mut self, _buf: &mut Vec<u8>) -> IoResult<usize> {
+        Ok(0)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn read_to_string(&mut self, _buf: &mut String) -> IoResult<usize> {
+        Ok(0)
+    }
+}
+
+impl traits::BufRead for NullIo {
+    #[inline]
+    fn fill_buf(&mut self) -> IoResult<&[u8]> {
+        Ok(&[])
+    }
+
+    #[inline]
+    fn consume(&mut self, _amt: usize) {}
+}
+
+impl traits::Write for NullIo {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, _buf: &[u8]) -> IoResult<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> IoResult<()> {
+        Ok(())
+    }
+}
+
+impl traits::Seek for NullIo {
+    #[inline]
+    fn seek(&mut self, pos: traits::SeekFrom) -> IoResult<u64> {
+        let (traits::SeekFrom::Start(_)
+        | traits::SeekFrom::End(0..)
+        | traits::SeekFrom::Current(0..)) = pos
+        else {
+            return Err(static_io_err!(
+                ErrorKind::InvalidInput,
+                "invalid seek to a negative position"
+            ));
+        };
+        Ok(0)
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> IoResult<u64> {
+        Ok(0)
+    }
+}
+
+#[cfg(feature = "std")]
 impl io::Read for NullIo {
     #[inline]
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
@@ -64,6 +143,7 @@ impl io::Read for NullIo {
     }
 }
 
+#[cfg(feature = "std")]
 impl io::BufRead for NullIo {
     #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
@@ -74,6 +154,7 @@ impl io::BufRead for NullIo {
     fn consume(&mut self, _amt: usize) {}
 }
 
+#[cfg(feature = "std")]
 impl io::Write for NullIo {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -94,6 +175,7 @@ impl io::Write for NullIo {
     }
 }
 
+#[cfg(feature = "std")]
 impl io::Seek for NullIo {
     #[inline]
     fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
@@ -113,6 +195,7 @@ impl io::Seek for NullIo {
     }
 }
 
+#[cfg(feature = "std")]
 impl SplitIo for NullIo {
     type Reader = NullIo;
     type Writer = NullIo;
@@ -131,6 +214,222 @@ impl SplitIo for NullIo {
     }
 }
 
+/// Reader yielding an infinite stream of a single repeated byte, usable in
+/// `core`, `alloc`, and `std` environments.
+///
+/// Like `std::io::Repeat`, unbounded `read_to_end` and `read_to_string` calls
+/// fail immediately with [`ErrorKind::OutOfMemory`].
+#[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
+pub struct Repeat(u8);
+
+impl Repeat {
+    /// Returns the byte repeated by this reader.
+    #[inline]
+    pub const fn byte(&self) -> u8 {
+        self.0
+    }
+}
+
+/// Creates an instance of [`Repeat`] that infinitely yields `byte`.
+#[inline]
+pub const fn repeat(byte: u8) -> Repeat {
+    Repeat(byte)
+}
+
+impl traits::Read for Repeat {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        buf.fill(self.0);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> IoResult<()> {
+        buf.fill(self.0);
+        Ok(())
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn read_to_end(&mut self, _buf: &mut Vec<u8>) -> IoResult<usize> {
+        Err(IoError::from_kind(ErrorKind::OutOfMemory))
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn read_to_string(&mut self, _buf: &mut String) -> IoResult<usize> {
+        Err(IoError::from_kind(ErrorKind::OutOfMemory))
+    }
+}
+
+#[cfg(feature = "std")]
+impl io::Read for Repeat {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        buf.fill(self.0);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        buf.fill(self.0);
+        Ok(())
+    }
+
+    #[inline]
+    fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+        let mut total = 0usize;
+        for buf in bufs {
+            buf.fill(self.0);
+            total = total.saturating_add(buf.len());
+        }
+        Ok(total)
+    }
+
+    #[inline]
+    fn read_to_end(&mut self, _buf: &mut Vec<u8>) -> io::Result<usize> {
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
+
+    #[inline]
+    fn read_to_string(&mut self, _buf: &mut String) -> io::Result<usize> {
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
+}
+
+fn counted_io_read<R: traits::Read>(
+    count: &mut u64,
+    reader: &mut R,
+    buf: &mut [u8],
+) -> IoResult<usize> {
+    if buf.is_empty() {
+        let read = reader.read(buf)?;
+        if read != 0 {
+            return Err(static_io_err!(
+                ErrorKind::InvalidData,
+                "inner reader reported non-zero bytes read into an empty buffer"
+            ));
+        }
+        return Ok(0);
+    }
+    let remaining = u64::MAX - *count;
+    if remaining == 0 {
+        return Err(IoError::from_kind(ErrorKind::OutOfMemory));
+    }
+    let allowed = match usize::try_from(remaining) {
+        Ok(rem) => buf.len().min(rem),
+        Err(_) => buf.len(),
+    };
+    let read = reader.read(&mut buf[..allowed])?;
+    if read > allowed {
+        return Err(static_io_err!(
+            ErrorKind::InvalidData,
+            "inner reader reported more bytes than requested buffer slice"
+        ));
+    }
+    *count += read as u64;
+    Ok(read)
+}
+
+fn counted_io_fill_buf<R: traits::BufRead>(count: u64, reader: &mut R) -> IoResult<&[u8]> {
+    let remaining = u64::MAX - count;
+    if remaining == 0 {
+        return Err(IoError::from_kind(ErrorKind::OutOfMemory));
+    }
+    let buf = reader.fill_buf()?;
+    let allowed = match usize::try_from(remaining) {
+        Ok(rem) => buf.len().min(rem),
+        Err(_) => buf.len(),
+    };
+    Ok(&buf[..allowed])
+}
+
+#[inline]
+fn counted_io_consume<R: traits::BufRead>(count: &mut u64, reader: &mut R, amt: usize) {
+    let remaining = u64::MAX - *count;
+    let amt = match usize::try_from(remaining) {
+        Ok(rem) => amt.min(rem),
+        Err(_) => amt,
+    };
+    *count += amt as u64;
+    reader.consume(amt);
+}
+
+fn counted_io_write<W: traits::Write>(
+    count: &mut u64,
+    writer: &mut W,
+    buf: &[u8],
+) -> IoResult<usize> {
+    if buf.is_empty() {
+        let written = writer.write(buf)?;
+        if written != 0 {
+            return Err(static_io_err!(
+                ErrorKind::InvalidData,
+                "inner writer reported non-zero bytes written from an empty buffer"
+            ));
+        }
+        return Ok(0);
+    }
+    let remaining = u64::MAX - *count;
+    if remaining == 0 {
+        return Err(IoError::from_kind(ErrorKind::OutOfMemory));
+    }
+    let allowed = match usize::try_from(remaining) {
+        Ok(rem) => buf.len().min(rem),
+        Err(_) => buf.len(),
+    };
+    let written = writer.write(&buf[..allowed])?;
+    if written > allowed {
+        return Err(static_io_err!(
+            ErrorKind::InvalidData,
+            "inner writer reported more bytes than provided buffer slice"
+        ));
+    }
+    *count += written as u64;
+    Ok(written)
+}
+
+// Generic constructors accept non-'static readers, so they cannot use Any.
+// Also reject a directly wrapped Repeat as a best-effort precaution. Type
+// names are diagnostic and can collide. This check can only deny a bulk
+// read, never grant access, downcast, or replace the explicit infinite flag.
+#[cfg(any(feature = "alloc", feature = "std"))]
+fn looks_like_repeat<R>() -> bool {
+    let name = any::type_name::<R>();
+    let is_core_repeat =
+        name == any::type_name::<Repeat>() || name == any::type_name::<&mut Repeat>();
+    #[cfg(feature = "std")]
+    let is_std_repeat =
+        name == any::type_name::<io::Repeat>() || name == any::type_name::<&mut io::Repeat>();
+    #[cfg(not(feature = "std"))]
+    let is_std_repeat = false;
+    is_core_repeat || is_std_repeat
+}
+
+#[cfg(feature = "alloc")]
+struct IoBulkRead<'a, R> {
+    count: &'a mut u64,
+    reader: &'a mut R,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a, R> IoBulkRead<'a, R> {
+    fn new(count: &'a mut u64, reader: &'a mut R, infinite: bool) -> IoResult<Self> {
+        if infinite || looks_like_repeat::<R>() {
+            return Err(IoError::from_kind(ErrorKind::OutOfMemory));
+        }
+        Ok(Self { count, reader })
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<R: traits::Read> traits::Read for IoBulkRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        counted_io_read(self.count, self.reader, buf)
+    }
+}
+
+#[cfg(feature = "std")]
 fn counted_read<R: io::Read>(count: &mut u64, reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     if buf.is_empty() {
         let read = reader.read(buf)?;
@@ -163,8 +462,10 @@ fn counted_read<R: io::Read>(count: &mut u64, reader: &mut R, buf: &mut [u8]) ->
 
 // Bound the work per call when a scalar fallback consumes just one slice.
 // Skip leading empty descriptors first so a batch never signals a false EOF.
+#[cfg(feature = "std")]
 const VECTORED_BATCH_SIZE: usize = 64;
 
+#[cfg(feature = "std")]
 fn vectored_batch<T>(
     bufs: &[T],
     len: impl Fn(&T) -> usize,
@@ -181,6 +482,7 @@ fn vectored_batch<T>(
     (start..end, total)
 }
 
+#[cfg(feature = "std")]
 fn counted_read_vectored<R: io::Read>(
     count: &mut u64,
     reader: &mut R,
@@ -205,6 +507,7 @@ fn counted_read_vectored<R: io::Read>(
     counted_read(count, reader, &mut bufs[0])
 }
 
+#[cfg(feature = "std")]
 fn counted_fill_buf<R: io::BufRead>(count: u64, reader: &mut R) -> io::Result<&[u8]> {
     let remaining = u64::MAX - count;
     if remaining == 0 {
@@ -218,6 +521,7 @@ fn counted_fill_buf<R: io::BufRead>(count: u64, reader: &mut R) -> io::Result<&[
     Ok(&buf[..allowed])
 }
 
+#[cfg(feature = "std")]
 #[inline]
 fn counted_consume<R: io::BufRead>(count: &mut u64, reader: &mut R, amt: usize) {
     let remaining = u64::MAX - *count;
@@ -229,6 +533,7 @@ fn counted_consume<R: io::BufRead>(count: &mut u64, reader: &mut R, amt: usize) 
     reader.consume(amt);
 }
 
+#[cfg(feature = "std")]
 fn counted_write<W: io::Write>(count: &mut u64, writer: &mut W, buf: &[u8]) -> io::Result<usize> {
     if buf.is_empty() {
         let written = writer.write(buf)?;
@@ -259,6 +564,7 @@ fn counted_write<W: io::Write>(count: &mut u64, writer: &mut W, buf: &[u8]) -> i
     Ok(written)
 }
 
+#[cfg(feature = "std")]
 fn counted_write_vectored<W: io::Write>(
     count: &mut u64,
     writer: &mut W,
@@ -286,20 +592,13 @@ fn counted_write_vectored<W: io::Write>(
 // Use the standard bulk-read loops over our checked scalar reads. Delegating
 // directly to the inner reader would lose partial counts on error and could
 // consume bytes beyond the counter's remaining range.
+#[cfg(feature = "std")]
 struct BulkRead<'a, R> {
     count: &'a mut u64,
     reader: &'a mut R,
 }
 
-// Generic constructors accept non-'static readers, so they cannot use Any.
-// Also reject a directly wrapped Repeat as a best-effort precaution. Type
-// names are diagnostic and can collide. This check can only deny a bulk
-// read, never grant access, downcast, or replace the explicit infinite flag.
-fn looks_like_repeat<R>() -> bool {
-    any::type_name::<R>() == any::type_name::<io::Repeat>()
-        || any::type_name::<R>() == any::type_name::<&mut io::Repeat>()
-}
-
+#[cfg(feature = "std")]
 impl<'a, R> BulkRead<'a, R> {
     fn new(count: &'a mut u64, reader: &'a mut R, infinite: bool) -> io::Result<Self> {
         if infinite || looks_like_repeat::<R>() {
@@ -309,43 +608,46 @@ impl<'a, R> BulkRead<'a, R> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<R: io::Read> io::Read for BulkRead<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         counted_read(self.count, self.reader, buf)
     }
 }
 
-/// Counts the exact number of bytes read through [`io::Read`] and
-/// [`io::BufRead`].
+/// Counts the exact number of bytes read through [`traits::Read`] and
+/// [`traits::BufRead`] (as well as `std::io::Read` and `std::io::BufRead` under
+/// `std`).
 ///
 /// Wraps any reader `R`, defaulting to [`NullIo`]. Short reads advance the
 /// counter only by the number of bytes actually transferred, failed reads leave
 /// the counter unchanged, and arithmetic overflow of [`u64`] is reported as
-/// [`io::ErrorKind::OutOfMemory`] rather than panicking or wrapping.
+/// [`ErrorKind::OutOfMemory`] rather than panicking or wrapping.
 ///
 /// [`Self::repeat`] and [`Self::zeros`] reject unbounded bulk reads. Generic
-/// constructors also check for a directly wrapped [`io::Repeat`] by diagnostic
-/// type name as a best effort. Names can collide and a reader behind another
-/// adapter may still be infinite. Use [`io::Read::take`] to limit bulk reads
-/// from arbitrary streams. Vectored
+/// constructors also check for a directly wrapped [`Repeat`] (or
+/// `std::io::Repeat`) by diagnostic type name as a best effort. Names can
+/// collide and a reader behind another adapter may still be infinite. Use
+/// [`traits::Read::take`] to limit bulk reads from arbitrary streams. Vectored
 /// reads process up to 64 slices per call after skipping leading empty slices.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::io::{Cursor, Read};
-///
-/// use amplify_io::ReadCounter;
+/// use amplify_io::traits::Read;
+/// use amplify_io::{Cursor, ReadCounter};
 ///
 /// let mut counter = ReadCounter::with(Cursor::new(b"amplify"));
 /// let mut buf = [0u8; 4];
 /// counter.read_exact(&mut buf).unwrap();
 /// assert_eq!(&buf, b"ampl");
 /// assert_eq!(counter.count(), 4);
-///
-/// let mut rest = Vec::new();
+/// # #[cfg(feature = "alloc")]
+/// # {
+/// let mut rest = amplify_io::alloc::vec::Vec::new();
 /// counter.read_to_end(&mut rest).unwrap();
 /// assert_eq!(counter.count(), 7);
+/// # }
 /// ```
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 pub struct ReadCounter<R = NullIo> {
@@ -369,43 +671,42 @@ impl Default for ReadCounter<NullIo> {
     }
 }
 
-impl ReadCounter<io::Repeat> {
+impl ReadCounter<Repeat> {
     /// Creates a [`ReadCounter`] over an infinite stream of zero bytes
     /// with the same bulk-read protection as [`Self::repeat`].
     #[inline]
-    pub fn zeros() -> Self {
+    pub const fn zeros() -> Self {
         Self::repeat(0)
     }
 
     /// Creates a [`ReadCounter`] over an infinite stream repeating `byte`.
     ///
-    /// Like [`io::Repeat`], it rejects `read_to_end` and `read_to_string` with
-    /// [`io::ErrorKind::OutOfMemory`] before reading. To read a finite prefix,
-    /// wrap the counter with [`io::Read::take`].
+    /// Like [`Repeat`], it rejects `read_to_end` and `read_to_string` with
+    /// [`ErrorKind::OutOfMemory`] before reading. To read a finite prefix, wrap
+    /// the counter with [`traits::Read::take`].
     ///
     /// ```
-    /// use std::io::Read;
-    ///
     /// use amplify_io::ReadCounter;
+    /// use amplify_io::traits::Read;
     ///
     /// let mut reader = ReadCounter::repeat(b'x');
-    /// let mut text = String::new();
-    /// reader.by_ref().take(3).read_to_string(&mut text).unwrap();
-    /// assert_eq!(text, "xxx");
+    /// let mut buf = [0u8; 3];
+    /// reader.read_exact(&mut buf).unwrap();
+    /// assert_eq!(&buf, b"xxx");
     /// assert_eq!(reader.count(), 3);
     /// ```
     #[inline]
-    pub fn repeat(byte: u8) -> Self {
+    pub const fn repeat(byte: u8) -> Self {
         Self::repeat_with_count(byte, 0)
     }
 
     /// Creates a repeating reader with an initial count and the same
     /// bulk-read protection as [`Self::repeat`].
     #[inline]
-    pub fn repeat_with_count(byte: u8, count: u64) -> Self {
+    pub const fn repeat_with_count(byte: u8, count: u64) -> Self {
         Self {
             count,
-            reader: io::repeat(byte),
+            reader: Repeat(byte),
             infinite: true,
         }
     }
@@ -414,7 +715,7 @@ impl ReadCounter<io::Repeat> {
 impl<R> ReadCounter<R> {
     /// Wraps `reader` with the byte counter initialized to `0`.
     ///
-    /// Bulk reads use counted scalar reads. For [`io::Repeat`], prefer
+    /// Bulk reads use counted scalar reads. For [`Repeat`], prefer
     /// [`ReadCounter::repeat`] so unbounded bulk reads fail immediately.
     #[inline]
     pub const fn with(reader: R) -> Self {
@@ -423,7 +724,7 @@ impl<R> ReadCounter<R> {
 
     /// Wraps `reader` with the byte counter initialized to `count`.
     ///
-    /// For [`io::Repeat`], use [`ReadCounter::repeat_with_count`] to retain
+    /// For [`Repeat`], use [`ReadCounter::repeat_with_count`] to retain
     /// protection against unbounded bulk reads.
     #[inline]
     pub const fn with_count(reader: R, count: u64) -> Self {
@@ -495,6 +796,36 @@ impl<R> AsRef<R> for ReadCounter<R> {
     }
 }
 
+impl<R: traits::Read> traits::Read for ReadCounter<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        counted_io_read(&mut self.count, &mut self.reader, buf)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> IoResult<usize> {
+        IoBulkRead::new(&mut self.count, &mut self.reader, self.infinite)?.read_to_end(buf)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_to_string(&mut self, buf: &mut String) -> IoResult<usize> {
+        IoBulkRead::new(&mut self.count, &mut self.reader, self.infinite)?.read_to_string(buf)
+    }
+}
+
+impl<R: traits::BufRead> traits::BufRead for ReadCounter<R> {
+    #[inline]
+    fn fill_buf(&mut self) -> IoResult<&[u8]> {
+        counted_io_fill_buf(self.count, &mut self.reader)
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        counted_io_consume(&mut self.count, &mut self.reader, amt);
+    }
+}
+
+#[cfg(feature = "std")]
 impl<R: io::Read> io::Read for ReadCounter<R> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -515,6 +846,7 @@ impl<R: io::Read> io::Read for ReadCounter<R> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<R: io::BufRead> io::BufRead for ReadCounter<R> {
     #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
@@ -527,7 +859,7 @@ impl<R: io::BufRead> io::BufRead for ReadCounter<R> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<R: AsFd> AsFd for ReadCounter<R> {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -535,7 +867,7 @@ impl<R: AsFd> AsFd for ReadCounter<R> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<R: AsRawFd> AsRawFd for ReadCounter<R> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
@@ -543,7 +875,7 @@ impl<R: AsRawFd> AsRawFd for ReadCounter<R> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<R: AsSocket> AsSocket for ReadCounter<R> {
     #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
@@ -551,7 +883,7 @@ impl<R: AsSocket> AsSocket for ReadCounter<R> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<R: AsRawSocket> AsRawSocket for ReadCounter<R> {
     #[inline]
     fn as_raw_socket(&self) -> RawSocket {
@@ -559,15 +891,15 @@ impl<R: AsRawSocket> AsRawSocket for ReadCounter<R> {
     }
 }
 
-/// Counts the exact number of bytes written through [`io::Write`].
+/// Counts the exact number of bytes written through [`traits::Write`] (and
+/// `std::io::Write` under `std`).
 ///
 /// By default (`W = `[`NullIo`]), `WriteCounter` discards written bytes while
 /// recording their length, making [`WriteCounter::new`] /
 /// [`WriteCounter::default`] a zero-allocation sizing sink. It can also wrap
 /// any writer `W` via [`WriteCounter::with`] or [`From`], advancing the counter
 /// only by the bytes actually accepted by `W`. Arithmetic overflow of [`u64`]
-/// is reported as [`io::ErrorKind::OutOfMemory`] rather than panicking or
-/// wrapping.
+/// is reported as [`ErrorKind::OutOfMemory`] rather than panicking or wrapping.
 ///
 /// Vectored writes process up to 64 slices per call after skipping leading
 /// empty slices. Retry with the unwritten suffix after a short write.
@@ -575,20 +907,21 @@ impl<R: AsRawSocket> AsRawSocket for ReadCounter<R> {
 /// # Examples
 ///
 /// ```
-/// use std::io::Write;
-///
 /// use amplify_io::WriteCounter;
+/// use amplify_io::traits::Write;
 ///
 /// // Standalone sizing sink:
 /// let mut sink_counter = WriteCounter::default();
 /// sink_counter.write_all(b"hello").unwrap();
 /// assert_eq!(sink_counter.count(), 5);
-///
+/// # #[cfg(feature = "alloc")]
+/// # {
 /// // Wrapping an actual writer:
-/// let mut buf_counter = WriteCounter::with(Vec::new());
+/// let mut buf_counter = WriteCounter::with(amplify_io::alloc::vec::Vec::new());
 /// buf_counter.write_all(b"world").unwrap();
 /// assert_eq!(buf_counter.count(), 5);
 /// assert_eq!(buf_counter.into_writer(), b"world");
+/// # }
 /// ```
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 pub struct WriteCounter<W = NullIo> {
@@ -688,6 +1021,19 @@ impl<W> AsRef<W> for WriteCounter<W> {
     }
 }
 
+impl<W: traits::Write> traits::Write for WriteCounter<W> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        counted_io_write(&mut self.count, &mut self.writer, buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> IoResult<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(feature = "std")]
 impl<W: io::Write> io::Write for WriteCounter<W> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -705,7 +1051,7 @@ impl<W: io::Write> io::Write for WriteCounter<W> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<W: AsFd> AsFd for WriteCounter<W> {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -713,7 +1059,7 @@ impl<W: AsFd> AsFd for WriteCounter<W> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<W: AsRawFd> AsRawFd for WriteCounter<W> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
@@ -721,7 +1067,7 @@ impl<W: AsRawFd> AsRawFd for WriteCounter<W> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<W: AsSocket> AsSocket for WriteCounter<W> {
     #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
@@ -729,7 +1075,7 @@ impl<W: AsSocket> AsSocket for WriteCounter<W> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<W: AsRawSocket> AsRawSocket for WriteCounter<W> {
     #[inline]
     fn as_raw_socket(&self) -> RawSocket {
@@ -745,17 +1091,20 @@ impl<W: AsRawSocket> AsRawSocket for WriteCounter<W> {
 /// Keep aliases private when enforcing a byte limit.
 ///
 /// Arithmetic overflow of either [`u64`] counter is reported as
-/// [`io::ErrorKind::OutOfMemory`] rather than panicking or wrapping.
+/// [`ErrorKind::OutOfMemory`] rather than panicking or wrapping.
 ///
-/// When `S` implements [`SplitIo`] (such as [`std::net::TcpStream`],
+/// Under `std`, when `S` implements `SplitIo` (such as `std::net::TcpStream`,
 /// `UnixStream`, [`IoPair`], or `(R, W)`), `IoCounter<S>` also implements
-/// [`SplitIo`] with [`ReadCounter<S::Reader>`] and [`WriteCounter<S::Writer>`]
-/// as its halves, preserving accumulated byte counts across splits and
-/// reuniting them on [`SplitIo::try_join`] / [`SplitIo::join`].
+/// `SplitIo` with
+/// [`ReadCounter<S::Reader>`] and [`WriteCounter<S::Writer>`] as its halves,
+/// preserving accumulated byte counts across splits and reuniting them on
+/// `SplitIo::try_join` / `SplitIo::join`.
 ///
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "std")]
+/// # {
 /// use std::io::{Read, Write};
 ///
 /// use amplify_io::{IoCounter, IoPair, SplitIo};
@@ -774,6 +1123,7 @@ impl<W: AsRawSocket> AsRawSocket for WriteCounter<W> {
 /// let reunited = IoCounter::<IoPair<_, _>>::join(reader, writer);
 /// assert_eq!(reunited.read_count(), 3);
 /// assert_eq!(reunited.write_count(), 3);
+/// # }
 /// ```
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug)]
 pub struct IoCounter<S = NullIo> {
@@ -809,7 +1159,10 @@ impl<R, W> IoCounter<IoPair<R, W>> {
     /// [`IoCounter`] over [`IoPair`], preserving both counts.
     #[inline]
     pub fn from_counters(reader: ReadCounter<R>, writer: WriteCounter<W>) -> Self {
+        #[cfg(any(feature = "alloc", feature = "std"))]
         let infinite = reader.infinite || looks_like_repeat::<R>();
+        #[cfg(not(any(feature = "alloc", feature = "std")))]
+        let infinite = reader.infinite;
         let (read_count, reader) = reader.into_parts();
         let (write_count, writer) = writer.into_parts();
         Self {
@@ -953,6 +1306,48 @@ impl<S> AsRef<S> for IoCounter<S> {
     }
 }
 
+impl<S: traits::Read> traits::Read for IoCounter<S> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        counted_io_read(&mut self.read_count, &mut self.stream, buf)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> IoResult<usize> {
+        IoBulkRead::new(&mut self.read_count, &mut self.stream, self.infinite)?.read_to_end(buf)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_to_string(&mut self, buf: &mut String) -> IoResult<usize> {
+        IoBulkRead::new(&mut self.read_count, &mut self.stream, self.infinite)?.read_to_string(buf)
+    }
+}
+
+impl<S: traits::BufRead> traits::BufRead for IoCounter<S> {
+    #[inline]
+    fn fill_buf(&mut self) -> IoResult<&[u8]> {
+        counted_io_fill_buf(self.read_count, &mut self.stream)
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        counted_io_consume(&mut self.read_count, &mut self.stream, amt);
+    }
+}
+
+impl<S: traits::Write> traits::Write for IoCounter<S> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        counted_io_write(&mut self.write_count, &mut self.stream, buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> IoResult<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(feature = "std")]
 impl<S: io::Read> io::Read for IoCounter<S> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -973,6 +1368,7 @@ impl<S: io::Read> io::Read for IoCounter<S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: io::BufRead> io::BufRead for IoCounter<S> {
     #[inline]
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
@@ -985,6 +1381,7 @@ impl<S: io::BufRead> io::BufRead for IoCounter<S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: io::Write> io::Write for IoCounter<S> {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -1002,6 +1399,7 @@ impl<S: io::Write> io::Write for IoCounter<S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: SplitIo> SplitIo for IoCounter<S> {
     type Reader = ReadCounter<S::Reader>;
     type Writer = WriteCounter<S::Writer>;
@@ -1060,7 +1458,7 @@ impl<S: SplitIo> SplitIo for IoCounter<S> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<S: AsFd> AsFd for IoCounter<S> {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -1068,7 +1466,7 @@ impl<S: AsFd> AsFd for IoCounter<S> {
     }
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(all(feature = "std", any(unix, target_os = "wasi")))]
 impl<S: AsRawFd> AsRawFd for IoCounter<S> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
@@ -1076,7 +1474,7 @@ impl<S: AsRawFd> AsRawFd for IoCounter<S> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<S: AsSocket> AsSocket for IoCounter<S> {
     #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
@@ -1084,7 +1482,7 @@ impl<S: AsSocket> AsSocket for IoCounter<S> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 impl<S: AsRawSocket> AsRawSocket for IoCounter<S> {
     #[inline]
     fn as_raw_socket(&self) -> RawSocket {
@@ -1092,10 +1490,13 @@ impl<S: AsRawSocket> AsRawSocket for IoCounter<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use std::collections::HashSet;
-    use std::io::{BufRead, Cursor, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+    use std::io::{
+        BufRead as _, Cursor, IoSlice, IoSliceMut, Read as StdRead, Seek as _, SeekFrom,
+        Write as StdWrite,
+    };
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
@@ -1119,7 +1520,7 @@ mod tests {
         }
     }
 
-    impl Read for ShortIo {
+    impl StdRead for ShortIo {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.fail_next {
                 self.fail_next = false;
@@ -1135,7 +1536,7 @@ mod tests {
         }
     }
 
-    impl Write for ShortIo {
+    impl StdWrite for ShortIo {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.fail_next {
                 self.fail_next = false;
@@ -1257,7 +1658,7 @@ mod tests {
 
     #[test]
     fn repeat_bulk_reads_fail_before_consuming_or_allocating() {
-        fn rejects_bulk_reads(reader: &mut dyn Read) {
+        fn rejects_bulk_reads(reader: &mut dyn StdRead) {
             let mut bytes = b"keep".to_vec();
             let mut text = String::from("keep");
             let capacities = (bytes.capacity(), text.capacity());
@@ -1278,8 +1679,8 @@ mod tests {
             ReadCounter::zeros(),
             ReadCounter::repeat(b'x'),
             ReadCounter::repeat_with_count(b'x', u64::MAX - 64),
-            ReadCounter::with(io::repeat(b'x')),
-            ReadCounter::with_count(io::repeat(b'x'), u64::MAX - 64),
+            ReadCounter::with(repeat(b'x')),
+            ReadCounter::with_count(repeat(b'x'), u64::MAX - 64),
         ] {
             // Keep this test bounded even if the bulk-read guard regresses.
             let start = u64::MAX - 64;
@@ -1295,10 +1696,26 @@ mod tests {
             rejects_bulk_reads(&mut reader);
             assert_eq!(reader.reset(), start);
             let mut prefix = String::new();
-            reader.by_ref().take(4).read_to_string(&mut prefix).unwrap();
+            StdRead::by_ref(&mut reader)
+                .take(4)
+                .read_to_string(&mut prefix)
+                .unwrap();
             assert!(prefix == "xxxx" || prefix == "\0\0\0\0");
             assert_eq!(reader.count(), 4);
         }
+        for mut std_reader in [
+            ReadCounter::with(io::repeat(b'x')),
+            ReadCounter::with_count(io::repeat(b'x'), u64::MAX - 64),
+        ] {
+            std_reader.count = u64::MAX - 64;
+            rejects_bulk_reads(&mut std_reader);
+            assert_eq!(std_reader.count(), u64::MAX - 64);
+        }
+        let mut core_inner = repeat(b'x');
+        let mut core_borrowed = ReadCounter::with_count(&mut core_inner, u64::MAX - 64);
+        rejects_bulk_reads(&mut core_borrowed);
+        assert_eq!(core_borrowed.count(), u64::MAX - 64);
+
         let mut inner = io::repeat(b'x');
         let mut borrowed = ReadCounter::with_count(&mut inner, u64::MAX - 64);
         rejects_bulk_reads(&mut borrowed);
@@ -1495,7 +1912,7 @@ mod tests {
         }
     }
 
-    impl Read for FaultyIo {
+    impl StdRead for FaultyIo {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             if let Some(kind) = self.fail_kind.take() {
                 return Err(io::Error::from(kind));
@@ -1527,7 +1944,7 @@ mod tests {
         }
     }
 
-    impl BufRead for FaultyIo {
+    impl io::BufRead for FaultyIo {
         fn fill_buf(&mut self) -> io::Result<&[u8]> {
             if let Some(kind) = self.fail_kind.take() {
                 return Err(io::Error::from(kind));
@@ -1541,7 +1958,7 @@ mod tests {
         }
     }
 
-    impl Write for FaultyIo {
+    impl StdWrite for FaultyIo {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             if let Some(kind) = self.fail_kind.take() {
                 return Err(io::Error::from(kind));

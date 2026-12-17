@@ -21,23 +21,30 @@
 // the License.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::cmp;
 use core::fmt::{self, Debug, Formatter};
-use std::io::{self, BufRead, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "std")]
+use std::io::{self, IoSlice, IoSliceMut};
 
 use super::deques::{AsDequeMut, AsDequeRef};
+use crate::error::static_io_err;
+use crate::traits::{self, checked_seek_pos};
+use crate::{ErrorKind, IoError, IoResult};
 
 /// A `CursorDeque` wraps an in-memory buffer and provides it with a
-/// [`Seek`] implementation.
+/// [`traits::Seek`] (and `std::io::Seek` under `std`) implementation.
 ///
 /// `CursorDeque`s are used with in-memory buffers, anything that implements
-/// [`AsDequeRef<u8>`], to allow them to implement [`Read`] and/or [`Write`],
+/// [`AsDequeRef<u8>`], to allow them to implement [`traits::Read`] and/or
+/// [`traits::Write`] (plus `std::io::Read` / `std::io::Write` under `std`),
 /// allowing these buffers to be used anywhere you might use a reader or writer
 /// that would otherwise need a standard file or network socket.
 ///
-/// This is similar to [`io::Cursor`], but works with [`VecDeque`].
-/// Invalid UTF-8 in [`Read::read_to_string`] leaves both the position and
-/// the destination unchanged.
+/// This is similar to [`crate::Cursor`], but works with [`VecDeque`].
+/// Invalid UTF-8 in [`traits::Read::read_to_string`] leaves both the position
+/// and the destination unchanged.
 ///
 /// Seeking beyond the end is allowed. The next nonempty write fills the
 /// gap with zeroes. Use [`Self::with_write_limit`] for untrusted positions.
@@ -68,20 +75,19 @@ impl<T: AsDequeRef<u8>> CursorDeque<T> {
 
     /// Creates a cursor that permits writes ending at or before `limit`.
     ///
-    /// A nonempty [`Write::write`] or [`Write::write_vectored`] that would
-    /// exceed the limit fails with [`io::ErrorKind::FileTooLarge`] before
-    /// copying or reserving any buffer space. Position overflow returns
-    /// [`io::ErrorKind::InvalidInput`]. Empty writes always succeed.
+    /// A nonempty write that would exceed the limit fails with
+    /// [`ErrorKind::FileTooLarge`] before copying or reserving any buffer
+    /// space. Position overflow returns [`ErrorKind::InvalidInput`]. Empty
+    /// writes always succeed.
     ///
     /// The limit applies only to writes through this cursor. Existing
     /// contents, reads, seeks and direct mutation via [`Self::get_mut`]
     /// remain unrestricted. Allocated capacity can exceed the limit.
     ///
     /// ```
-    /// use std::collections::VecDeque;
-    /// use std::io::{ErrorKind, Write};
-    ///
-    /// use amplify_io::CursorDeque;
+    /// use amplify_io::alloc::collections::VecDeque;
+    /// use amplify_io::traits::Write;
+    /// use amplify_io::{CursorDeque, ErrorKind};
     ///
     /// let mut cursor = CursorDeque::with_write_limit(VecDeque::new(), 4);
     /// cursor.set_position(3);
@@ -148,33 +154,6 @@ impl<T: AsDequeRef<u8>> CursorDeque<T> {
 }
 
 #[inline]
-fn cursor_seek(pos: &mut u64, len: u64, style: SeekFrom) -> io::Result<u64> {
-    let (base_pos, offset) = match style {
-        SeekFrom::Start(n) => {
-            *pos = n;
-            return Ok(n);
-        }
-        SeekFrom::End(n) => (len, n),
-        SeekFrom::Current(n) => (*pos, n),
-    };
-    let new_pos = if offset >= 0 {
-        base_pos.checked_add(offset as u64)
-    } else {
-        base_pos.checked_sub(offset.wrapping_neg() as u64)
-    };
-    match new_pos {
-        Some(n) => {
-            *pos = n;
-            Ok(*pos)
-        }
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid seek to a negative or overflowing position",
-        )),
-    }
-}
-
-#[inline]
 fn remaining_slices(pos: u64, inner: &VecDeque<u8>) -> (&[u8], &[u8]) {
     let Ok(pos_idx) = usize::try_from(pos) else {
         return (&[], &[]);
@@ -191,7 +170,7 @@ fn remaining_slices(pos: u64, inner: &VecDeque<u8>) -> (&[u8], &[u8]) {
 }
 
 #[inline]
-fn cursor_read(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut [u8]) -> io::Result<usize> {
+fn cursor_read(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut [u8]) -> IoResult<usize> {
     let (first, second) = remaining_slices(*pos, inner);
     if first.is_empty() || buf.is_empty() {
         return Ok(0);
@@ -208,13 +187,14 @@ fn cursor_read(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut [u8]) -> io::Resul
     Ok(written)
 }
 
-fn cursor_read_to_end(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut Vec<u8>) -> io::Result<usize> {
+fn cursor_read_to_end(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut Vec<u8>) -> IoResult<usize> {
     let (first, second) = remaining_slices(*pos, inner);
     let remaining = first.len() + second.len();
     if remaining == 0 {
         return Ok(0);
     }
-    buf.try_reserve(remaining)?;
+    buf.try_reserve(remaining)
+        .map_err(|_| IoError::from_kind(ErrorKind::OutOfMemory))?;
     buf.extend_from_slice(first);
     buf.extend_from_slice(second);
     *pos = pos.saturating_add(remaining as u64);
@@ -222,15 +202,12 @@ fn cursor_read_to_end(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut Vec<u8>) ->
 }
 
 #[inline]
-fn valid_utf8(bytes: &[u8]) -> io::Result<&str> {
-    core::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+fn valid_utf8(bytes: &[u8]) -> IoResult<&str> {
+    core::str::from_utf8(bytes)
+        .map_err(|_| static_io_err!(ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
 }
 
-fn cursor_read_to_string(
-    pos: &mut u64,
-    inner: &VecDeque<u8>,
-    buf: &mut String,
-) -> io::Result<usize> {
+fn cursor_read_to_string(pos: &mut u64, inner: &VecDeque<u8>, buf: &mut String) -> IoResult<usize> {
     let (first, second) = remaining_slices(*pos, inner);
     let remaining = first.len() + second.len();
     if remaining == 0 {
@@ -247,7 +224,9 @@ fn cursor_read_to_string(
             .rev()
             .take(3)
             .position(|&byte| !matches!(byte, 0x80..=0xBF))
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or_else(|| {
+                static_io_err!(ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+            })?;
         let (prefix, tail) = first.split_at(first.len() - trailing - 1);
         let leading = second
             .iter()
@@ -264,7 +243,8 @@ fn cursor_read_to_string(
     };
     let prefix = valid_utf8(prefix)?;
     let suffix = valid_utf8(suffix)?;
-    buf.try_reserve(remaining)?;
+    buf.try_reserve(remaining)
+        .map_err(|_| IoError::from_kind(ErrorKind::OutOfMemory))?;
     buf.push_str(prefix);
     buf.push_str(middle);
     buf.push_str(suffix);
@@ -273,7 +253,7 @@ fn cursor_read_to_string(
 }
 
 #[inline]
-fn cursor_fill_buf(pos: u64, inner: &VecDeque<u8>) -> io::Result<&[u8]> {
+fn cursor_fill_buf(pos: u64, inner: &VecDeque<u8>) -> IoResult<&[u8]> {
     Ok(remaining_slices(pos, inner).0)
 }
 
@@ -287,49 +267,36 @@ impl<T: AsDequeRef<u8> + Debug> Debug for CursorDeque<T> {
     }
 }
 
-impl<T: AsDequeRef<u8>> Seek for CursorDeque<T> {
+impl<T: AsDequeRef<u8>> traits::Seek for CursorDeque<T> {
     #[inline]
-    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        cursor_seek(&mut self.pos, self.inner.as_deque_ref().len() as u64, style)
+    fn seek(&mut self, style: traits::SeekFrom) -> IoResult<u64> {
+        checked_seek_pos(&mut self.pos, self.inner.as_deque_ref().len() as u64, style)
     }
 
     #[inline]
-    fn stream_position(&mut self) -> io::Result<u64> {
+    fn stream_position(&mut self) -> IoResult<u64> {
         Ok(self.pos)
     }
 }
 
-impl<T: AsDequeRef<u8>> Read for CursorDeque<T> {
+impl<T: AsDequeRef<u8>> traits::Read for CursorDeque<T> {
     #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         cursor_read(&mut self.pos, self.inner.as_deque_ref(), buf)
     }
 
-    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        let inner = self.inner.as_deque_ref();
-        let mut total = 0usize;
-        for buf in bufs {
-            let n = cursor_read(&mut self.pos, inner, buf)?;
-            total += n;
-            if n < buf.len() {
-                break;
-            }
-        }
-        Ok(total)
-    }
-
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> IoResult<usize> {
         cursor_read_to_end(&mut self.pos, self.inner.as_deque_ref(), buf)
     }
 
-    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+    fn read_to_string(&mut self, buf: &mut String) -> IoResult<usize> {
         cursor_read_to_string(&mut self.pos, self.inner.as_deque_ref(), buf)
     }
 }
 
-impl<T: AsDequeRef<u8>> BufRead for CursorDeque<T> {
+impl<T: AsDequeRef<u8>> traits::BufRead for CursorDeque<T> {
     #[inline]
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+    fn fill_buf(&mut self) -> IoResult<&[u8]> {
         cursor_fill_buf(self.pos, self.inner.as_deque_ref())
     }
 
@@ -340,29 +307,27 @@ impl<T: AsDequeRef<u8>> BufRead for CursorDeque<T> {
 }
 
 #[inline]
-fn validate_write_bounds(pos: u64, len: usize, limit: u64) -> io::Result<(usize, u64, usize)> {
-    let len_u64 = u64::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+fn validate_write_bounds(pos: u64, len: usize, limit: u64) -> IoResult<(usize, u64, usize)> {
+    let len_u64 = u64::try_from(len).map_err(|_| IoError::from_kind(ErrorKind::InvalidInput))?;
     let end = pos
         .checked_add(len_u64)
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or_else(|| IoError::from_kind(ErrorKind::InvalidInput))?;
     if end > limit {
-        return Err(io::ErrorKind::FileTooLarge.into());
+        return Err(IoError::from_kind(ErrorKind::FileTooLarge));
     }
-    let end_idx = usize::try_from(end).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let end_idx = usize::try_from(end).map_err(|_| IoError::from_kind(ErrorKind::InvalidInput))?;
     if isize::try_from(end_idx).is_err() {
-        return Err(io::ErrorKind::OutOfMemory.into());
+        return Err(IoError::from_kind(ErrorKind::OutOfMemory));
     }
     Ok((end_idx - len, end, end_idx))
 }
 
-fn reserve_and_zero_pad(
-    inner: &mut VecDeque<u8>,
-    pos_idx: usize,
-    end_idx: usize,
-) -> io::Result<()> {
+fn reserve_and_zero_pad(inner: &mut VecDeque<u8>, pos_idx: usize, end_idx: usize) -> IoResult<()> {
     let additional = end_idx.saturating_sub(inner.len());
     if additional > 0 {
-        inner.try_reserve(additional)?;
+        inner
+            .try_reserve(additional)
+            .map_err(|_| IoError::from_kind(ErrorKind::OutOfMemory))?;
     }
     if pos_idx > inner.len() {
         inner.resize(pos_idx, 0);
@@ -391,8 +356,8 @@ fn write_reserved_slice(inner: &mut VecDeque<u8>, pos_idx: usize, buf: &[u8]) {
     }
 }
 
-impl<T: AsDequeMut<u8>> Write for CursorDeque<T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl<T: AsDequeMut<u8>> traits::Write for CursorDeque<T> {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -402,6 +367,74 @@ impl<T: AsDequeMut<u8>> Write for CursorDeque<T> {
         write_reserved_slice(inner, pos_idx, buf);
         self.pos = end;
         Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> IoResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: AsDequeRef<u8>> io::Seek for CursorDeque<T> {
+    #[inline]
+    fn seek(&mut self, style: io::SeekFrom) -> io::Result<u64> {
+        traits::Seek::seek(self, style.into()).map_err(io::Error::from)
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.pos)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: AsDequeRef<u8>> io::Read for CursorDeque<T> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        cursor_read(&mut self.pos, self.inner.as_deque_ref(), buf).map_err(io::Error::from)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let inner = self.inner.as_deque_ref();
+        let mut total = 0usize;
+        for buf in bufs {
+            let n = cursor_read(&mut self.pos, inner, buf).map_err(io::Error::from)?;
+            total += n;
+            if n < buf.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        cursor_read_to_end(&mut self.pos, self.inner.as_deque_ref(), buf).map_err(io::Error::from)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        cursor_read_to_string(&mut self.pos, self.inner.as_deque_ref(), buf)
+            .map_err(io::Error::from)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: AsDequeRef<u8>> io::BufRead for CursorDeque<T> {
+    #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        cursor_fill_buf(self.pos, self.inner.as_deque_ref()).map_err(io::Error::from)
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.pos = self.pos.saturating_add(amt as u64);
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: AsDequeMut<u8>> io::Write for CursorDeque<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        traits::Write::write(self, buf).map_err(io::Error::from)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -414,9 +447,10 @@ impl<T: AsDequeMut<u8>> Write for CursorDeque<T> {
         if total_len == 0 {
             return Ok(0);
         }
-        let (pos_idx, end, end_idx) = validate_write_bounds(self.pos, total_len, self.write_limit)?;
+        let (pos_idx, end, end_idx) = validate_write_bounds(self.pos, total_len, self.write_limit)
+            .map_err(io::Error::from)?;
         let inner = self.inner.as_deque_mut();
-        reserve_and_zero_pad(inner, pos_idx, end_idx)?;
+        reserve_and_zero_pad(inner, pos_idx, end_idx).map_err(io::Error::from)?;
         let mut cur_pos = pos_idx;
         for slice in bufs {
             if !slice.is_empty() {
@@ -434,8 +468,9 @@ impl<T: AsDequeMut<u8>> Write for CursorDeque<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod test {
+    use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
     use std::rc::Rc;
     use std::sync::Arc;
 

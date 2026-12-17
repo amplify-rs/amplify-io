@@ -114,9 +114,15 @@ untrusted I/O or seek offsets must impose appropriate resource limits.
 ## Feature and platform boundaries
 
 - Default features: `std` (which implies `alloc`).
-- `--no-default-features --features alloc`: `no_std` + `alloc`, providing
-  `AsDequeRef` and `AsDequeMut` (including `core::cell::Ref` and `RefMut`).
-- `--no-default-features`: `no_std` without allocation (no items enabled).
+- `--no-default-features --features alloc`: `no_std` + `alloc`, providing core
+  I/O traits, `Cursor`, `CursorDeque`, `AsDequeRef`, `AsDequeMut`, counters,
+  `IoError::new` custom payloads (with `Arc` when `target_has_atomic = "ptr"`,
+  or snapshot fallback on targets without pointer atomics), and bulk read
+  helpers.
+- `--no-default-features`: allocator-free `core` `no_std`, providing
+  `traits::{Read, BufRead, Write, Seek, SeekFrom, Take}`, `ErrorKind`,
+  `StaticIoError`, `IoError`, `Cursor`, `NullIo`, `Repeat`, `ReadCounter`,
+  `WriteCounter`, `IoCounter`, `IoPair`, and `JoinIoError`.
 
 ## Reporting Security Issues
 

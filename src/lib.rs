@@ -20,32 +20,26 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Zero-dependency I/O adapters, byte counters, stream splitting, and
-//! deque-backed cursor helpers.
+//! Zero-dependency I/O traits, error wrappers, cursors, byte counters, and
+//! stream splitting helpers for `no_std` and `std` environments.
 //!
-//! Enable `alloc` for deque access or `std` (the default) for the full API.
-//! With both features disabled this crate exports no items.
+//! - **Core (`default-features = false`)**: [`traits::Read`],
+//!   [`traits::BufRead`], [`traits::Write`], [`traits::Seek`],
+//!   [`traits::SeekFrom`], [`traits::Take`], [`ErrorKind`], [`StaticIoError`],
+//!   [`IoError`], [`IoResult`], [`Cursor`], [`NullIo`], [`Repeat`], [`repeat`],
+//!   [`ReadCounter`], [`WriteCounter`], [`IoCounter`], [`IoPair`], and
+//!   [`JoinIoError`].
+//! - **`alloc` feature**: adds `AsDequeRef`, `AsDequeMut`, `CursorDeque`,
+//!   growable [`Cursor`] / `Vec<u8>` / `VecDeque<u8>` writers, custom
+//!   `IoError::new` payloads, and bulk read helpers (`read_to_end`,
+//!   `read_to_string`, `read_until`, `read_line`).
+//! - **`std` feature (default)**: adds `std::io` trait and error conversions,
+//!   `StdIo`, `SplitIo`, `SplitIoError`, `StreamReader`, and `StreamWriter`.
+//!
+//! The `no_std` byte-stream traits live in [`traits`] rather than at the crate
+//! root so glob-importing `amplify_io::*` alongside `std::io::{Read, Write}`
+//! never causes trait-method ambiguity.
 
-#![cfg_attr(
-    feature = "alloc",
-    doc = "
-[`AsDequeRef`] and [`AsDequeMut`] provide shared and mutable access to
-[`alloc::collections::VecDeque`] buffers.
-"
-)]
-#![cfg_attr(
-    feature = "std",
-    doc = "
-- [`IoError`] wraps [`std::io::Error`] with cloning, comparison and hashing.
-- [`SplitIo`] splits streams into [`StreamReader`] and [`StreamWriter`] handles.
-  [`SplitIoError`] and [`JoinIoError`] preserve handles on failure. [`IoPair`]
-  combines independent handles.
-- [`ReadCounter`], [`WriteCounter`] and [`IoCounter`] count transfers through
-  the adapter. [`NullIo`] provides a no-op endpoint.
-- [`CursorDeque`] provides a seekable cursor over a deque. Use
-  [`CursorDeque::with_write_limit`] when input determines the write position.
-"
-)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -55,25 +49,28 @@
 #[cfg(feature = "alloc")]
 pub extern crate alloc;
 
+mod counter;
+mod cursor;
+mod error;
+mod split;
+/// `no_std`-compatible byte-stream traits (`Read`, `BufRead`, `Write`, `Seek`,
+/// `SeekFrom`, `Take`) and `StdIo` adapter.
+pub mod traits;
+
+#[cfg(feature = "alloc")]
+mod cursor_deque;
 #[cfg(feature = "alloc")]
 mod deques;
+
+pub use counter::{IoCounter, NullIo, ReadCounter, Repeat, WriteCounter, repeat};
+pub use cursor::Cursor;
+#[cfg(feature = "alloc")]
+pub use cursor_deque::CursorDeque;
 #[cfg(feature = "alloc")]
 pub use deques::{AsDequeMut, AsDequeRef};
-
+pub use error::{ErrorKind, IoError, IoResult, StaticIoError};
+pub use split::{IoPair, JoinIoError};
 #[cfg(feature = "std")]
-mod counter;
+pub use split::{SplitIo, SplitIoError, StreamReader, StreamWriter};
 #[cfg(feature = "std")]
-mod cursor_deque;
-#[cfg(feature = "std")]
-mod split;
-#[cfg(feature = "std")]
-mod error;
-
-#[cfg(feature = "std")]
-pub use counter::{IoCounter, NullIo, ReadCounter, WriteCounter};
-#[cfg(feature = "std")]
-pub use cursor_deque::CursorDeque;
-#[cfg(feature = "std")]
-pub use error::IoError;
-#[cfg(feature = "std")]
-pub use split::{IoPair, JoinIoError, SplitIo, SplitIoError, StreamReader, StreamWriter};
+pub use traits::StdIo;

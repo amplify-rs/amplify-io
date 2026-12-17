@@ -1,14 +1,20 @@
 # `amplify_io`
 
-Zero-dependency I/O adapters, byte counters, stream splitting, and deque cursor
-helpers for the Rust Amplify family.
+Zero-dependency I/O traits, error wrappers, cursors, byte counters, and stream
+splitting helpers for the Rust Amplify family.
 
 ## Features
 
-- `alloc`: provides `AsDequeRef` and `AsDequeMut` traits over `VecDeque`.
-- `std` (default): enables `alloc` plus `IoError`, `SplitIo`, `IoPair`,
-  `StreamReader`, `StreamWriter`, `NullIo`, `ReadCounter`, `WriteCounter`,
-  `IoCounter`, and `CursorDeque`.
+- *(no features)*: `core`-only `no_std` support providing `traits::{Read,
+  BufRead, Write, Seek, SeekFrom, Take}`, `ErrorKind`, `StaticIoError`,
+  `IoError`, `IoResult`, `Cursor`, `NullIo`, `Repeat`, `repeat`, `ReadCounter`,
+  `WriteCounter`, `IoCounter`, `IoPair`, and `JoinIoError`.
+- `alloc`: adds `AsDequeRef`, `AsDequeMut`, `CursorDeque`, growable `Cursor` /
+  `Vec<u8>` / `VecDeque<u8>` writers, custom `IoError::new` payloads, and bulk
+  reads (`read_to_end`, `read_to_string`, `read_until`, `read_line`).
+- `std` (default): enables `alloc` plus `std::io` trait/error conversions,
+  `StdIo`, `SplitIo`, `SplitIoError`, `StreamReader`, `StreamWriter`, and
+  `IoPair::stdio`.
 
 ## Bounded I/O
 

@@ -2,6 +2,136 @@
 //
 // Written in 2019-2026 by Dr. Maxim Orlovsky <orlovsky@ubideco.org>
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[test]
+fn core_cursor_counters_null_repeat_and_errors_work_without_alloc() {
+    use core::error::Error as CoreError;
+
+    use amplify_io::traits::{BufRead, Read, Seek, SeekFrom, Write};
+    use amplify_io::{
+        Cursor, ErrorKind, IoCounter, IoError, IoPair, NullIo, ReadCounter, WriteCounter, repeat,
+    };
+
+    fn assert_core_error<E: CoreError>() {}
+    assert_core_error::<IoError>();
+
+    let e_eof = IoError::from(ErrorKind::UnexpectedEof);
+    assert_eq!(e_eof.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(e_eof.clone(), e_eof);
+    assert!(e_eof.raw_os_error().is_none());
+
+    let mut null = NullIo;
+    assert_eq!(Read::read(&mut null, &mut [0u8; 4]).unwrap(), 0);
+    assert_eq!(BufRead::fill_buf(&mut null).unwrap(), b"");
+    BufRead::consume(&mut null, 0);
+    assert_eq!(Write::write(&mut null, b"abc").unwrap(), 3);
+    Write::flush(&mut null).unwrap();
+    assert_eq!(Seek::seek(&mut null, SeekFrom::Start(4)).unwrap(), 0);
+    assert_eq!(
+        Seek::seek(&mut null, SeekFrom::Current(-1))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let mut cursor = Cursor::new([10u8, 20, 30, 40]);
+    assert!(!cursor.is_empty());
+    assert!(!cursor.is_eof());
+    let mut head = [0u8; 2];
+    cursor.read_exact(&mut head).unwrap();
+    assert_eq!(head, [10, 20]);
+    assert_eq!(cursor.remaining_slice(), &[30, 40]);
+    assert_eq!(cursor.seek(SeekFrom::End(-1)).unwrap(), 3);
+    let mut tail = [0u8; 1];
+    cursor.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, [40]);
+    assert!(cursor.is_eof());
+    assert_eq!(
+        cursor.read_exact(&mut tail).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+
+    let mut out_buf = [0u8; 4];
+    let mut limited_out = Cursor::with_write_limit(&mut out_buf[..], 3);
+    limited_out.write_all(b"abc").unwrap();
+    assert_eq!(
+        limited_out.write(b"d").unwrap_err().kind(),
+        ErrorKind::FileTooLarge
+    );
+    assert_eq!(&out_buf, b"abc\0");
+
+    let mut zeros = ReadCounter::zeros();
+    let mut four = [0xFFu8; 4];
+    zeros.read_exact(&mut four).unwrap();
+    assert_eq!(four, [0; 4]);
+    assert_eq!(zeros.count(), 4);
+
+    let mut rep = ReadCounter::with(repeat(0x5A).take(3));
+    let mut three = [0u8; 3];
+    rep.read_exact(&mut three).unwrap();
+    assert_eq!(three, [0x5A; 3]);
+    assert_eq!(Read::read(&mut rep, &mut [0u8; 1]).unwrap(), 0);
+    assert_eq!(rep.count(), 3);
+
+    let mut wc = WriteCounter::new();
+    wc.write_all(b"strict").unwrap();
+    assert_eq!(wc.count(), 6);
+
+    let mut pair_storage = [0u8; 3];
+    let mut io_counter = IoCounter::from_pair(&b"xyz"[..], &mut pair_storage[..]);
+    let mut r3 = [0u8; 3];
+    io_counter.read_exact(&mut r3).unwrap();
+    io_counter.write_all(&r3).unwrap();
+    assert_eq!(io_counter.counts(), (3, 3));
+    let (_, _, IoPair { writer, .. }) = io_counter.into_parts();
+    assert!(writer.is_empty());
+    assert_eq!(&pair_storage, b"xyz");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn alloc_cursor_cursor_deque_and_custom_errors_work_without_std() {
+    use amplify_io::alloc::collections::VecDeque;
+    use amplify_io::alloc::string::String;
+    use amplify_io::alloc::vec::Vec;
+    use amplify_io::traits::{BufRead, Read, Seek, SeekFrom, Write};
+    use amplify_io::{Cursor, CursorDeque, ErrorKind, IoError, ReadCounter, StaticIoError};
+
+    static CUSTOM: StaticIoError = StaticIoError::new(ErrorKind::InvalidData, "bad frame");
+    let custom = IoError::new(ErrorKind::InvalidData, CUSTOM);
+    assert_eq!(custom.kind(), ErrorKind::InvalidData);
+    assert_eq!(custom.clone(), custom);
+
+    let mut vec_cur = Cursor::with_write_limit(Vec::new(), 5);
+    vec_cur.set_position(2);
+    vec_cur.write_all(b"abc").unwrap();
+    assert_eq!(
+        vec_cur.write(b"d").unwrap_err().kind(),
+        ErrorKind::FileTooLarge
+    );
+    vec_cur.rewind().unwrap();
+    let mut read_back = Vec::new();
+    vec_cur.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back.as_slice(), b"\0\0abc");
+
+    let mut dq = CursorDeque::with_write_limit(VecDeque::new(), 11);
+    dq.write_all(b"line1\nline2").unwrap();
+    assert_eq!(dq.write(b"!").unwrap_err().kind(), ErrorKind::FileTooLarge);
+    dq.seek(SeekFrom::Start(0)).unwrap();
+    let mut first = String::new();
+    BufRead::read_line(&mut dq, &mut first).unwrap();
+    assert_eq!(first, "line1\n");
+
+    let mut inf = ReadCounter::zeros();
+    assert_eq!(
+        Read::read_to_end(&mut inf, &mut Vec::new())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::OutOfMemory
+    );
+}
+
 #[cfg(feature = "alloc")]
 #[test]
 fn deque_traits_work_across_vec_deque_variants() {
